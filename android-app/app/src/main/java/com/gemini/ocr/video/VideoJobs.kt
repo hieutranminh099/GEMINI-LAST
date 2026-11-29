@@ -94,6 +94,32 @@ class VideoJobs internal constructor(
     suspend fun create(uri:Uri,title:String):VideoProject=withContext(Dispatchers.IO){
         store.importVideo(uri,title).also{refresh()}
     }
+    internal suspend fun relinkSource(id: String, expectedUri: String, selected: Uri, confirmedOriginal: Boolean): VideoProject =
+        withContext(Dispatchers.IO) { edits.withLock {
+            requireNoBatch()
+            check(busy.value == null) { "Tạm dừng xử lý trước khi chọn lại video nguồn." }
+            val old = store.load(id)
+            check(old.uri == expectedUri) { "Video nguồn đã thay đổi. Mở lại dự án để kiểm tra trước khi chọn tệp." }
+            val owner = File(store.folder(id), "batch-owner").takeIf { it.length() == 36L }?.readText()
+            val size = owner?.let { batchId ->
+                runCatching { com.gemini.ocr.batch.BatchStore(context).load(batchId).items.firstOrNull { it.projectId == id }?.bytes }
+                    .getOrNull()
+            } ?: 0L
+            VideoSourceRecovery.verify(context, old, selected, size, confirmedOriginal)
+            if (selected.scheme == "content") runCatching {
+                context.contentResolver.takePersistableUriPermission(selected, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val retained = store.retainVideoSource(id, selected)
+            try {
+                if (retained != selected) VideoSourceRecovery.verify(context, old, retained, size, confirmedOriginal)
+                currentCoroutineContext().ensureActive()
+                store.save(old.copy(uri = retained.toString(), originalSourceUri = selected.toString()))
+            } catch (failure: Throwable) {
+                // A changed retained URI is the private copy created for this attempt only.
+                if (retained != selected) retained.path?.let { File(it).delete() }
+                throw failure
+            }.also { refresh() }
+        } }
     /** A visual rescan has a separate timeline; previously reviewed work remains available. */
     suspend fun createVisualRevision(id:String):VideoProject=withContext(Dispatchers.IO){edits.withLock {
         requireNoBatch()
@@ -177,17 +203,37 @@ class VideoJobs internal constructor(
         val translationEdited=previous.translation!=cue.translation
         val edited=when {
             sourceChanged && !translationEdited->cue.copy(translation="",approved=false,model="",error="",localDraft="",refinementState="",
-                rawZh=previous.rawZh.ifBlank{previous.source},correctedZh=cue.source,draftVi="",polishedVi="",version=previous.version+1)
+                rawZh=previous.rawZh.ifBlank{previous.source},correctedZh=cue.source,draftVi="",polishedVi="",version=previous.version+1,
+                qualityFlags=cue.qualityFlags - OFFLINE_EMPTY_TRANSLATION)
             translationEdited->cue.copy(model="user-edited",error="",rawZh=previous.rawZh.ifBlank{previous.source},
                 correctedZh=if(sourceChanged)cue.source else previous.correctedZh,
                 draftVi=previous.draftVi.ifBlank{previous.translation},polishedVi=cue.translation,version=previous.version+1,localDraft=if(sourceChanged)"" else previous.localDraft,
-                refinementState=if(p.translationMode==VideoTranslationMode.HYBRID && cue.translation.isNotBlank())"done" else "")
+                refinementState=if(p.translationMode==VideoTranslationMode.HYBRID && cue.translation.isNotBlank())"done" else "",
+                qualityFlags=if(cue.translation.isNotBlank())cue.qualityFlags - OFFLINE_EMPTY_TRANSLATION else cue.qualityFlags)
             else->cue.copy(error=previous.error,model=previous.model,localDraft=previous.localDraft,refinementState=previous.refinementState)
         }
         val rows=VideoTimeline.validate(p.cues.map{if(it.id==cue.id)edited else it},p.durationMs)
-        val saved=store.save(p.copy(cues=rows,pipeline=p.pipeline.invalidateFrom(if(sourceChanged)BatchPipelineStage.CLEAN else BatchPipelineStage.POLISH),exportedMp4="",stage=VideoStage.REVIEW,
+        val revised = p.copy(cues=rows,pipeline=p.pipeline.invalidateFrom(if(sourceChanged)BatchPipelineStage.CLEAN else BatchPipelineStage.POLISH),exportedMp4="",stage=VideoStage.REVIEW,
             resumeStage=if(p.scanMs<p.durationMs && p.resumeStage==VideoStage.EXTRACTING)VideoStage.EXTRACTING else VideoStage.TRANSLATING,
-            message="Đã lưu thay đổi. Approved chỉ áp dụng khi bạn xác nhận."));refresh();queueSync(saved)
+            message="Đã lưu thay đổi. Approved chỉ áp dụng khi bạn xác nhận.")
+        val repaired = p.translationMode == VideoTranslationMode.OFFLINE && !sourceChanged && previous.translation.isBlank() &&
+            VideoStageProgress.translationComplete(revised)
+        val stagedRepair = repaired && revised.pipeline.version > 0 &&
+            VideoStagedPipeline.completed(revised, BatchPipelineStage.CLEAN)
+        val translated = if (stagedRepair) revised.copy(
+            pipeline = revised.pipeline.record(BatchPipelineStage.TRANSLATE, "COMPLETE", rows.size.toLong()),
+            progress = revised.progress.coerceAtMost(99), message = "Đã bổ sung đủ bản dịch. Tiếp tục hoàn thiện phụ đề."
+        ) else if (repaired && revised.pipeline.version == 0) revised.copy(progress = 100) else revised
+        // Keep the edit even if finalizing SRT/ASS fails (for example, storage is full).
+        val saved = store.save(translated)
+        val ready = try {
+            if (stagedRepair && saved.offlinePolishPolicy == VideoPolishPolicy.NONE) {
+                val reviewed = saved.copy(cues = offlineReviewCues(saved.cues),
+                    pipeline = saved.pipeline.record(BatchPipelineStage.POLISH, "COMPLETE", rows.size.toLong()))
+                store.save(finishStagedSubtitles(reviewed))
+            } else saved
+        } finally { refresh() }
+        queueSync(ready)
     } }
     suspend fun retryCue(id:String,cueId:String)=withContext(Dispatchers.IO){
         edits.withLock {
@@ -461,7 +507,7 @@ class VideoJobs internal constructor(
                         if(p.translationMode==VideoTranslationMode.OFFLINE && !optedIn){
                             persist(p.copy(stage=VideoStage.REVIEW,progress=100,
                                 pipeline=p.pipeline.record(pipelineStage,"COMPLETE",p.cues.size.toLong()),
-                                cues=p.cues.map{if(it.protectedText)it else it.copy(qualityFlags=(it.qualityFlags+"POLISH_OFFLINE_REVIEW").distinct())},
+                                cues=offlineReviewCues(p.cues),
                                 message="Đã giữ bản dịch offline. Không gọi AI khi bạn chọn offline; các câu cần kiểm tra được đánh dấu."))
                             return@launch
                         }
@@ -564,17 +610,13 @@ class VideoJobs internal constructor(
                         return@launch
                     }
                     if(pipelineStage==BatchPipelineStage.FINISH){
-                        require(p.cues.all{VideoTranslationPlan.isComplete(it,p.translationMode==VideoTranslationMode.HYBRID)}){"Còn câu chưa dịch; chưa đánh dấu hoàn tất."}
-                        VideoTimeline.validate(p.cues,p.durationMs)
-                        store.writeSubtitle(id, "translated.srt", VideoTimeline.srt(p.cues, p.durationMs))
-                        store.writeSubtitle(id, "translated.ass", VideoTimeline.ass(p))
-                        persist(p.copy(stage=VideoStage.REVIEW,progress=100,pipeline=p.pipeline.record(pipelineStage,"COMPLETE",p.cues.size.toLong()),
-                            message="Đã lưu phụ đề. Kiểm tra các câu được đánh dấu rồi xác nhận xuất hoặc lưu Kho phim."))
+                        persist(finishStagedSubtitles(p))
                         return@launch
                     }
                 }
                 if(export){
                     require(!p.sourceExtractionPending){"Chưa nhận hết phụ đề nguồn. Bấm Tiếp tục xử lý trước khi xuất."}
+                    require(p.cues.none(VideoOfflineOcrDrafts::needsReconciliation)) { "Hoàn tất đối chiếu OCR trước khi xuất." }
                     require(p.cues.isNotEmpty() && p.cues.all{it.translation.isNotBlank()}){"Dịch hoặc sửa xong các câu trước khi xuất MP4."}
                     VideoTimeline.validate(p.cues,p.durationMs);gate();persist(p.copy(stage=intended,progress=0,message="Đang xuất MP4 có phụ đề…"))
                     val output=store.exportFile(id,"partial.mp4")
@@ -623,7 +665,7 @@ class VideoJobs internal constructor(
                                         val updated = VideoOfflineOcrDrafts.accept(p.cues, results)
                                         if (updated != p.cues) {
                                             persist(p.copy(cues = updated, model = VideoOfflineTranslator.MODEL))
-                                            recordFirstOfflineTranslation()
+                                            if (needsFirstOfflineTiming && updated.any { it.translation.isNotBlank() }) recordFirstOfflineTranslation()
                                         }
                                     }
                                 })
@@ -779,25 +821,49 @@ class VideoJobs internal constructor(
                     } else null
                     var failedGroup: Exception? = null
                     try {
-                        if(local!=null)while(true){
-                            gate();val index=p.cues.indexOfFirst{VideoTranslationPlan.needsLocalDraft(it,hybrid)};if(index<0)break
-                            val row=p.cues[index]
-                            persist(p.copy(stage=VideoStage.TRANSLATING,message="Đang dịch offline câu ${index+1}/${p.cues.size}${if(hybrid)"; tiếp theo Gemini hiệu chỉnh ngữ cảnh" else ""}…"))
-                            // Translate each complete subtitle, never infer cue mapping from returned line breaks.
-                            // An exact duplicate can reuse this project's local result; no contextual cloud reuse.
-                            val translated = if (contextualDrafts != null) {
-                                contextualDrafts.lookup(p.cues, index) ?: run {
-                                    local.translateSubtitle(row.source, p.glossary).also { contextualDrafts.remember(p.cues, index, it) }
+                        if (local != null) {
+                            val knownDrafts = mutableMapOf<String, String>()
+                            if (contextualDrafts == null) p.cues.forEach { cue ->
+                                if (!cue.protectedText && cue.translation.isNotBlank() && cue.localDraft.isNotBlank()) {
+                                    knownDrafts.putIfAbsent(cue.source, cue.localDraft)
                                 }
-                            } else {
-                                val reused=p.cues.firstOrNull{it.id!=row.id && !it.protectedText && it.source==row.source && it.localDraft.isNotBlank()}?.localDraft
-                                local.translateSubtitle(row.source, p.glossary, reusableDraft = reused)
                             }
-                            val updated=p.cues.toMutableList();updated[index]=row.copy(translation=translated,localDraft=translated,
-                                refinementState=if(hybrid)"pending" else "",approved=false,model=VideoOfflineTranslator.MODEL,error="")
-                            persist(p.copy(cues=updated,model=VideoOfflineTranslator.MODEL,
-                                progress=unstagedTranslationPercent(updated, hybrid)))
-                            recordFirstOfflineTranslation()
+                            persist(p.copy(stage = VideoStage.TRANSLATING, message = "Đang dịch các câu còn thiếu trên máy…"))
+                            var index = 0
+                            while (index < p.cues.size) {
+                                val changes = mutableMapOf<Int, VideoCue>()
+                                try {
+                                    while (index < p.cues.size && changes.size < OFFLINE_CHECKPOINT_CUES) {
+                                        val at = index++
+                                        val cue = p.cues[at]
+                                        if (!VideoTranslationPlan.needsLocalDraft(cue, false)) continue
+                                        gate()
+                                        val translated = if (contextualDrafts != null) {
+                                            contextualDrafts.lookup(p.cues, at) ?: local.translateSubtitle(cue.source, p.glossary)
+                                                ?.also { contextualDrafts.remember(p.cues, at, it) }
+                                        } else {
+                                            local.translateSubtitle(cue.source, p.glossary, reusableDraft = knownDrafts[cue.source])
+                                                ?.also { knownDrafts.putIfAbsent(cue.source, it) }
+                                        }
+                                        changes[at] = cue.withOfflineTranslation(translated)
+                                    }
+                                } finally {
+                                    // Each completed result belongs to this immutable timeline. Save this
+                                    // bounded prefix on orderly cancellation or a later model error too.
+                                    if (changes.isNotEmpty()) withContext(NonCancellable) {
+                                        val updated = p.cues.toMutableList()
+                                        changes.forEach { (at, cue) -> updated[at] = cue }
+                                        persist(p.copy(cues = updated, model = VideoOfflineTranslator.MODEL,
+                                            progress = unstagedTranslationPercent(updated, false),
+                                            message = "Đã lưu kết quả đến câu $index/${p.cues.size}."))
+                                        if (changes.values.any { it.translation.isNotBlank() }) recordFirstOfflineTranslation()
+                                    }
+                                }
+                            }
+                        }
+                        if (p.translationMode == VideoTranslationMode.OFFLINE) {
+                            val remaining = p.cues.count { it.translation.isBlank() }
+                            if (remaining > 0) throw VideoOfflineTranslationIncomplete(remaining)
                         }
                         var pendingRepair:VideoTranslationPlan.Batch?=null
                         val textClient=VideoTranslationClient(context)
@@ -1076,10 +1142,27 @@ class VideoJobs internal constructor(
             }
         }
     }
+    private fun offlineReviewCues(cues: List<VideoCue>) = cues.map { cue ->
+        if (cue.protectedText || "POLISH_OFFLINE_REVIEW" in cue.qualityFlags) cue
+        else cue.copy(qualityFlags = cue.qualityFlags + "POLISH_OFFLINE_REVIEW")
+    }
+
+    private fun finishStagedSubtitles(project: VideoProject): VideoProject {
+        require(VideoStageProgress.translationComplete(project)) { "Còn câu chưa dịch hoặc chưa đối chiếu; chưa đánh dấu hoàn tất." }
+        val srt = VideoTimeline.srt(project.cues, project.durationMs)
+        val ass = VideoTimeline.ass(project)
+        store.writeSubtitle(project.id, "translated.srt", srt)
+        store.writeSubtitle(project.id, "translated.ass", ass)
+        return project.copy(stage = VideoStage.REVIEW, progress = 100,
+            pipeline = project.pipeline.record(BatchPipelineStage.FINISH, "COMPLETE", project.cues.size.toLong()),
+            message = "Đã lưu phụ đề. Kiểm tra các câu được đánh dấu rồi xác nhận xuất hoặc lưu Kho phim.")
+    }
+
     suspend fun exportText(id:String,destination:Uri,ass:Boolean=false,validateSnapshot:(VideoProject)->Unit={})=withContext(Dispatchers.IO){
         val p=synchronized(this@VideoJobs) { store.load(id).also(validateSnapshot) }
         VideoTimeline.validate(p.cues,p.durationMs)
         require(!p.sourceExtractionPending){"Chưa nhận hết phụ đề nguồn. Bấm Tiếp tục xử lý trước khi xuất."}
+        require(p.cues.none(VideoOfflineOcrDrafts::needsReconciliation)) { "Hoàn tất đối chiếu OCR trước khi xuất." }
         protectSource(p,destination)
         require(p.cues.isNotEmpty() && p.cues.all{it.translation.isNotBlank()}){"Có câu chưa dịch."}
         checkNotNull(context.contentResolver.openOutputStream(destination,"wt")).use{it.write((if(ass)VideoTimeline.ass(p) else VideoTimeline.srt(p.cues,p.durationMs)).toByteArray(Charsets.UTF_8))}
@@ -1104,10 +1187,12 @@ class VideoJobs internal constructor(
     }
     private fun queueSync(project:VideoProject) {
         // Cloud status is separate: a pending login/upload must never fail completed local work.
-        if(project.stage in setOf(VideoStage.REVIEW,VideoStage.COMPLETE) && project.cues.isNotEmpty() && project.cues.all{it.translation.isNotBlank()})
+        if(project.stage in setOf(VideoStage.REVIEW,VideoStage.COMPLETE) && project.cues.isNotEmpty() &&
+            project.cues.all { it.translation.isNotBlank() && !VideoOfflineOcrDrafts.needsReconciliation(it) })
             runCatching { VideoCloudSync.get(context).enqueue(project.id) }
     }
     companion object {
+        private const val OFFLINE_CHECKPOINT_CUES = 32
         private val INCOMPLETE_RESPONSE_CODES = setOf("TEXT_INCOMPLETE_RESPONSE", "TEXT_TRUNCATED")
         /** Debug-only observation of synthetic worker failures; never logged or persisted. */
         @Volatile internal var workerFailureForTest: ((Throwable) -> Unit)? = null

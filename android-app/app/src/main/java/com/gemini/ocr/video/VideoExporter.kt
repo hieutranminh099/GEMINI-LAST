@@ -174,7 +174,10 @@ object VideoExporter {
         gate()
         checkLive()
         val encoderFactory = qualitySource?.let { uri ->
-            val sourceBitrate = withContext(Dispatchers.IO) { readSourceVideoBitrate(context, uri) }
+            val sourceBitrate = withContext(Dispatchers.IO) {
+                VideoSourceRecovery.requireReadable(context, uri)
+                readSourceVideoBitrate(context, uri)
+            }
             checkLive()
             SourceQualityEncoderFactory(context.applicationContext, sourceBitrate)
         }

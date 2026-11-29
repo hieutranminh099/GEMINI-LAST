@@ -108,10 +108,13 @@ class VideoActivity : ComponentActivity() {
         setContent {
             OceanTheme {
                 Surface(Modifier.fillMaxSize()) { VideoWorkflowScreen(intent.getStringExtra("project").orEmpty(),
-                    intent.getStringExtra("ux_step").orEmpty(), onBack = { finish() }) }
+                    intent.getStringExtra("ux_step").orEmpty(), onBack = { finish() },
+                    initialCueId = intent.getStringExtra(EXTRA_CUE_ID).orEmpty()) }
             }
         }
     }
+
+    companion object { const val EXTRA_CUE_ID = "cue_id" }
 }
 
 private fun videoTime(ms: Long): String = String.format(Locale.ROOT, "%02d:%02d:%02d.%03d",
@@ -162,7 +165,8 @@ fun VideoScreen(initialProjectId: String = "", onBack: () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-internal fun VideoWorkflowScreen(initialProjectId: String, initialStep: String, onBack: () -> Unit) {
+internal fun VideoWorkflowScreen(initialProjectId: String, initialStep: String, onBack: () -> Unit,
+                                 initialCueId: String = "") {
     val context = LocalContext.current
     val jobs = remember { VideoJobs.get(context) }
     val projects by jobs.projects.collectAsState()
@@ -186,6 +190,7 @@ internal fun VideoWorkflowScreen(initialProjectId: String, initialStep: String, 
     var localBusy by remember { mutableStateOf(false) }
     var notice by rememberSaveable { mutableStateOf("") }
     var editId by rememberSaveable { mutableStateOf("") }
+    var pendingCueId by rememberSaveable(initialProjectId, initialCueId) { mutableStateOf(initialCueId) }
     var tracks by remember(selectedId) { mutableStateOf(emptyList<VideoTextTrack>()) }
     var seekRequest by remember(selectedId) { mutableStateOf<Pair<Long, Long>?>(null) }
     var fullscreen by rememberSaveable(selectedId) { mutableStateOf(false) }
@@ -407,6 +412,19 @@ internal fun VideoWorkflowScreen(initialProjectId: String, initialStep: String, 
             lastStage = current.stage.name
         }
     }
+    LaunchedEffect(project?.id, editable, pendingCueId) {
+        val current = project
+        if (!editable || current?.id != initialProjectId || pendingCueId.isBlank()) return@LaunchedEffect
+        val cue = current.cues.firstOrNull { it.id == pendingCueId }
+        pendingCueId = ""
+        if (cue != null) {
+            step = VideoWorkflowStep.REVIEW.ordinal
+            seekRequest = cue.startMs to System.nanoTime()
+            editId = cue.id
+        } else {
+            notice = "Câu đã thay đổi. Chọn câu cần sửa trong danh sách phụ đề."
+        }
+    }
     fun back() { if (step > 0) step = 0 else onBack() }
     BackHandler(enabled = !fullscreen && step > 0) { back() }
     val previewInput = project?.let { p -> VideoPreviewInput(p.copy(style = draftStyle ?: p.style), seekRequest,
@@ -480,6 +498,13 @@ internal fun VideoWorkflowScreen(initialProjectId: String, initialStep: String, 
                 LazyColumn(Modifier.weight(1f).fillMaxHeight().testTag("video_screen"), state = listState,
                     verticalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(top = 14.dp, bottom = 24.dp)) {
                     if (notice.isNotBlank()) item { StatusNotice(notice, error = noticeError) }
+                    if (project != null) item(key = "video-source-recovery") {
+                        VideoSourceRecoveryPanel(project, jobs,
+                            enabled = !localBusy && busyId == null && batchReservation == null) { message, error ->
+                            notice = message
+                            noticeError = error
+                        }
+                    }
                     if (project != null && draftStyle != null && draftStyle != project.style) item {
                         StatusNotice("Đang xem trước kiểu phụ đề chưa lưu. Lưu cấu hình trước khi xuất để áp dụng thay đổi.")
                         Button(onClick = { draftStyle?.let { save(project.copy(style = it, exportedMp4 = "")) } },
@@ -586,6 +611,10 @@ internal fun VideoWorkflowScreen(initialProjectId: String, initialStep: String, 
                                     } else Text("Chưa bắt đầu xử lý", color = OceanColors.Muted)
                                     if (project.message.isNotBlank()) StatusNotice(project.message, error = project.stage == VideoStage.FAILED,
                                         onRetry = if (project.stage == VideoStage.FAILED && editable && issue == null) ({ startProcessing(project) }) else null)
+                                    if (editable) project.cues.firstOrNull { it.translation.isBlank() && it.error.isNotBlank() }?.let { cue ->
+                                        TextButton(onClick = { step = VideoWorkflowStep.REVIEW.ordinal; editId = cue.id },
+                                            modifier = Modifier.testTag("video_open_failed_cue")) { Text("Mở câu cần bổ sung") }
+                                    }
                                     Text("Có thể đóng màn hình. Tiến độ sẽ được lưu để tiếp tục.", style = MaterialTheme.typography.bodySmall)
                                 }
                                 ExpandableSection("Chi tiết xử lý") {
@@ -715,7 +744,8 @@ internal data class VideoExportReadiness(val total:Int,val translated:Int,val dr
     companion object {
         fun from(project:VideoProject)=VideoExportReadiness(project.cues.size,
             project.cues.count{it.translation.isNotBlank()},project.cues.count{!it.approved},
-            project.cues.count{it.refinementState=="pending"},project.sourceExtractionPending)
+            project.cues.count{it.refinementState=="pending"},
+            project.sourceExtractionPending || project.cues.any(VideoOfflineOcrDrafts::needsReconciliation))
     }
 }
 

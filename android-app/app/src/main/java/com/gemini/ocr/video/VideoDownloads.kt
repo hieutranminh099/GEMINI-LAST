@@ -30,6 +30,7 @@ object VideoDownloads {
             if(Build.VERSION.SDK_INT<29)throw IllegalArgumentException("Phiên bản Android này cần chọn thư mục lưu bằng trình chọn tệp.")
             VideoTimeline.validate(project.cues, project.durationMs)
             require(!project.sourceExtractionPending){"Chưa nhận hết phụ đề nguồn. Bấm Tiếp tục xử lý trước khi tải."}
+            require(project.cues.none(VideoOfflineOcrDrafts::needsReconciliation)) { "Hoàn tất đối chiếu OCR trước khi xuất." }
             require(project.cues.isNotEmpty() && project.cues.all { it.translation.isNotBlank() }) {
                 "Còn câu chưa dịch. Dịch hoặc sửa những câu trống trước khi tải phụ đề."
             }

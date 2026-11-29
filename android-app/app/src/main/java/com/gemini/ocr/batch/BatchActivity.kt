@@ -54,6 +54,7 @@ import com.gemini.ocr.video.videoSourceLabel
 import com.gemini.ocr.video.videoSourceUsesRoi
 import com.gemini.ocr.video.videoResolvedSourceLabel
 import com.gemini.ocr.video.videoUnclearSpeechNotice
+import com.gemini.ocr.video.rememberVideoSourceUnavailable
 import com.gemini.ocr.video.VideoTranslationPlan
 import com.gemini.ocr.video.VideoStageProgress
 import com.gemini.ocr.settings.AppSettings
@@ -128,7 +129,11 @@ fun BatchScreen(initialBatchId: String = "", addOnOpen: Boolean = false, onBack:
     var analyzeDialog by remember { mutableStateOf(false) }
     var suggestion by remember { mutableStateOf<BatchOrderSuggestion?>(null) }
     var analyzedBatch by remember { mutableStateOf<BatchProject?>(null) }
-    val batch = batches.firstOrNull { it.id == selectedId }
+    val batch = remember(batches, selectedId, busy, videos) {
+        batches.firstOrNull { it.id == selectedId }?.let {
+            if (busy == null) BatchWorkflowUi.afterOfflineEdits(it, videos) else it
+        }
+    }
     var filmContext by rememberSaveable(selectedId, batch?.contextProfile) { mutableStateOf(batch?.contextProfile.orEmpty()) }
     val confirmed = batch?.let { BatchLibraryTarget.saved(it, movies) } ?: false
     val editable = !working && busy == null && videoBusy == null && !confirmed
@@ -361,8 +366,9 @@ fun BatchScreen(initialBatchId: String = "", addOnOpen: Boolean = false, onBack:
             picker.launch(arrayOf("video/*"))
         }
     }
-    fun openVideo(id: String, targetStep: String) {
-        context.startActivity(Intent(context, VideoActivity::class.java).putExtra("project", id).putExtra("ux_step", targetStep))
+    fun openVideo(id: String, targetStep: String, cueId: String = "") {
+        context.startActivity(Intent(context, VideoActivity::class.java).putExtra("project", id)
+            .putExtra("ux_step", targetStep).putExtra(VideoActivity.EXTRA_CUE_ID, cueId))
     }
     @Composable
     fun EpisodeOutputs(batchId: String, item: BatchItem, project: VideoProject?) {
@@ -684,6 +690,7 @@ fun BatchScreen(initialBatchId: String = "", addOnOpen: Boolean = false, onBack:
                                 val project = videos.firstOrNull { it.id == item.projectId }
                                 BatchVideoCard(item, index, batch.items.size, project, false, false,
                                     { openVideo(item.projectId, "review") }, openEnabled = busy == null && videoBusy == null && !working,
+                                    onOpenCue = { openVideo(item.projectId, "review", it) },
                                     episodeOutputs = { EpisodeOutputs(batch.id, item, project) }, batch = batch, observedRunSince = observedRunSince)
                             }
                         }
@@ -712,6 +719,7 @@ fun BatchScreen(initialBatchId: String = "", addOnOpen: Boolean = false, onBack:
                                 val project = videos.firstOrNull { it.id == item.projectId }
                                 BatchVideoCard(item, index, batch.items.size, project, false, false,
                                     { openVideo(item.projectId, "review") }, openEnabled = busy == null && videoBusy == null && !working,
+                                    onOpenCue = { openVideo(item.projectId, "review", it) },
                                     episodeOutputs = { EpisodeOutputs(batch.id, item, project) }, batch = batch, observedRunSince = observedRunSince)
                             }
                             item { ExpandableSection("Đối chiếu các phiên bản phụ đề", "Giữ OCR gốc, chữ Trung đã kiểm tra, bản dịch nháp và sau hiệu đính.") {
@@ -989,8 +997,10 @@ private fun <T> BatchChoice(title: String, value: String, enabled: Boolean, opti
 private fun BatchVideoCard(item: BatchItem, index: Int, total: Int, project: VideoProject?, editable: Boolean,
     showOrdering: Boolean, onOpen: () -> Unit, openEnabled: Boolean = true,
     onRemove: () -> Unit = {}, onMove: (Int) -> Unit = {}, onEpisode: (String) -> Unit = {},
-    episodeOutputs: (@Composable () -> Unit)? = null, batch: BatchProject? = null, observedRunSince: Long? = null) {
+    episodeOutputs: (@Composable () -> Unit)? = null, batch: BatchProject? = null, observedRunSince: Long? = null,
+    onOpenCue: ((String) -> Unit)? = null) {
     var episode by rememberSaveable(item.projectId, item.episode) { mutableStateOf(item.episode) }
+    val sourceUnavailable by rememberVideoSourceUnavailable(project)
     Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = OceanColors.Card)) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1032,7 +1042,20 @@ private fun BatchVideoCard(item: BatchItem, index: Int, total: Int, project: Vid
             }
             if (project != null && !showOrdering) VideoAsrOverlapReviewButton(project)
             if (project != null && !showOrdering) videoUnclearSpeechNotice(project)?.let { StatusNotice(it) }
+            if (sourceUnavailable == true) {
+                StatusNotice("Không đọc được video nguồn của ${item.name}.", error = true)
+                TextButton(onClick = onOpen, enabled = if (showOrdering) editable else openEnabled,
+                    modifier = Modifier.testTag("batch_relink_source")) { Text("Chọn lại nguồn của video này") }
+            }
             BatchRetryErrorNotice(item, project, batch, observedRunSince)
+            if (onOpenCue != null && openEnabled) {
+                val legacyEmpty = item.error.contains("Model offline không trả bản dịch")
+                val unresolved = project?.cues?.firstOrNull { it.translation.isBlank() && (it.error.isNotBlank() || legacyEmpty) }
+                if (unresolved != null) TextButton(onClick = { onOpenCue(unresolved.id) },
+                    modifier = Modifier.testTag("batch_open_failed_cue")) {
+                    Text("Mở câu cần bổ sung · ${BatchWorkflowUi.duration(unresolved.startMs)}")
+                }
+            }
             if (showOrdering) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Tập ${item.episode.takeUnless { it.startsWith("video-") } ?: (index + 1)}", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)

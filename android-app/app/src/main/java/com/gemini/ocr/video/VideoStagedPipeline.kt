@@ -139,9 +139,11 @@ object VideoStagedPipeline {
             stage=VideoStage.READY,resumeStage=VideoStage.EXTRACTING,exportedMp4="",progress=0)
     }
     fun errorCode(error: Exception): String {
+        if(error is VideoOfflineTranslationIncomplete)return OFFLINE_EMPTY_TRANSLATION
         if(error is VideoApiException)return error.code
         if(error is VideoDecodeException)return error.code
         if(error is VideoQuotaWaitException)return "API_RATE_LIMIT"
+        if(error is VideoSourceUnavailable)return error.code
         if(error is SecurityException)return "SOURCE_PERMISSION"
         val text=error.message.orEmpty().trimStart().removePrefix("[").lowercase(java.util.Locale.ROOT)
         return when {

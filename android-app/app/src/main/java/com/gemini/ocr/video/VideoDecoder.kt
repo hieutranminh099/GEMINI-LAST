@@ -103,6 +103,7 @@ object VideoDecoder {
         checkpoint:suspend(Long,List<VideoCue>,JSONObject)->Unit,videoDrafts:Boolean):List<VideoCue> {
         val roi=project.roi
         require(roi.size==4 && roi.all{it.isFinite() && it in 0f..1f} && roi[2]-roi[0]>=.02f && roi[3]-roi[1]>=.02f){"Vùng chữ quá nhỏ hoặc không hợp lệ."}
+        VideoSourceRecovery.requireReadable(context, Uri.parse(project.uri))
         val extractor=VideoCodecBoundary.call("create_extractor",project.scanMs){MediaExtractor()};var codec:MediaCodec?=null;var started=false
         val ocr=OcrProcessor("zh");val ring=VideoOcrFrameRing()
         val tail=if(videoDrafts) VideoOcrTail() else null

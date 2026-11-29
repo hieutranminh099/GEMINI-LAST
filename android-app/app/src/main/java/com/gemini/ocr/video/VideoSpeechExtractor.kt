@@ -12,6 +12,7 @@ import java.text.Normalizer
 /** Project-private ASR checkpoints; completed source text is reused when only translation changes. */
 internal object VideoSpeechExtractor {
     suspend fun sourceHash(context: Context, uri: Uri, gate: suspend () -> Unit): String {
+        VideoSourceRecovery.requireReadable(context, uri)
         val digest = MessageDigest.getInstance("SHA-256")
         requireNotNull(context.contentResolver.openInputStream(uri)) { "Không thể đọc video cho nhận diện giọng nói." }.use { input ->
             val buffer = ByteArray(256 * 1024)

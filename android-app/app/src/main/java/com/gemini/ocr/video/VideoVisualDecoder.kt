@@ -25,6 +25,7 @@ object VideoVisualDecoder {
         require(roi.size==4 && roi.all{it.isFinite() && it in 0f..1f} &&
             roi[2]-roi[0]>=.02f && roi[3]-roi[1]>=.02f){"Vùng chữ quá nhỏ hoặc không hợp lệ."}
         require(project.translationMode!=VideoTranslationMode.OFFLINE){"Chế độ offline không gửi ảnh phụ đề."}
+        VideoSourceRecovery.requireReadable(context, Uri.parse(project.uri))
         val interval=project.visualSampleMs.also{require(it in setOf(250L,500L))}
         val extractor=MediaExtractor();var codec:MediaCodec?=null;var started=false
         val accumulator=VideoCueAccumulator(project.cues,project.carry)

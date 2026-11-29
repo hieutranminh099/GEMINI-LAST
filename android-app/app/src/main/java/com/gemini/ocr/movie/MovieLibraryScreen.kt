@@ -38,6 +38,7 @@ import com.gemini.ocr.batch.BatchLibraryTarget
 import com.gemini.ocr.ui.ExpandableSection
 import com.gemini.ocr.ui.StatusNotice
 import com.gemini.ocr.ui.ocean.*
+import com.gemini.ocr.video.sync.DriveInteractiveAuthorizationFailure
 import com.gemini.ocr.video.sync.VideoCloudSync
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -109,6 +110,7 @@ fun MovieLibraryScreen(modifier: Modifier = Modifier) {
     var notice by remember { mutableStateOf("") }
     var noticeError by remember { mutableStateOf(false) }
     var driveError by remember { mutableStateOf("") }
+    var retryDriveConsent by remember { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
     var importJob by remember { mutableStateOf<Job?>(null) }
     var importError by remember { mutableStateOf("") }
@@ -125,14 +127,19 @@ fun MovieLibraryScreen(modifier: Modifier = Modifier) {
         notice = ""
         noticeError = false
         importError = ""
-        if (drive) driveError = ""
+        if (drive) {
+            driveError = ""
+            retryDriveConsent = false
+        }
         return scope.launch {
             try { block() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 val message = e.message ?: "Chưa hoàn tất thao tác. Bạn có thể thử lại."
-                if (drive) driveError = message
-                else { noticeError = true; notice = message }
+                if (drive) {
+                    driveError = message
+                    retryDriveConsent = e is DriveInteractiveAuthorizationFailure
+                } else { noticeError = true; notice = message }
             }
             finally {
                 removingMediaFor = null
@@ -172,8 +179,10 @@ fun MovieLibraryScreen(modifier: Modifier = Modifier) {
     val connect: () -> Unit = {
         action(drive = true) {
             val pending = auth.authorize(selectAccount = true)
-            if (pending != null) consent.launch(IntentSenderRequest.Builder(pending.intentSender).build())
-            else cloud.refreshCloud()
+            if (pending != null) {
+                try { consent.launch(IntentSenderRequest.Builder(pending.intentSender).build()) }
+                catch (e: Exception) { auth.authorizationLaunchFailed() }
+            } else cloud.refreshCloud()
         }
     }
     val refreshDrive: () -> Unit = { action(drive = true) { cloud.refreshCloud() } }
@@ -312,7 +321,7 @@ fun MovieLibraryScreen(modifier: Modifier = Modifier) {
                         driveError = ""
                     }, enabled = !working) { Text("Ngắt kết nối trên thiết bị này") }
                 }
-                val reconnect = account.authorizationRequired || account.accountEmail.isBlank()
+                val reconnect = retryDriveConsent || account.authorizationRequired || account.accountEmail.isBlank()
                 if (account.authorizationRequired || driveError.isNotBlank()) {
                     StatusNotice(driveError.ifBlank { account.message }, error = true,
                         onRetry = if (working || account.busy) null else if (reconnect) connect else refreshDrive)

@@ -50,6 +50,7 @@ object VideoSubtitles {
     suspend fun embedded(context:Context,uri:Uri,durationMs:Long,selectedTrack:Int=-1,probeOnly:Boolean=false,
         gate:suspend()->Unit={},progress:(Int)->Unit={},allowEmpty:Boolean=false):Pair<List<VideoTextTrack>,List<VideoCue>> {
         require(uri.scheme in setOf("content","file")){"Chỉ nhận video được chọn trong máy."}
+        VideoSourceRecovery.requireReadable(context, uri)
         val dataSource=DefaultDataSource.Factory(context).createDataSource()
         val tracks=linkedMapOf<Int,VideoTextTrack>();val rows=linkedMapOf<Int,MutableList<VideoCue>>()
         val timelines=linkedMapOf<Int,VideoEmbeddedTimeline>()

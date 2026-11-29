@@ -14,6 +14,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
+internal const val OFFLINE_EMPTY_TRANSLATION = "OFFLINE_EMPTY_TRANSLATION"
+internal class VideoOfflineTranslationIncomplete(count: Int) :
+    IllegalStateException("Còn $count câu chưa có bản dịch trên máy. Mở câu cần bổ sung hoặc tiếp tục các câu còn thiếu.")
+
+private class VideoOfflineEmptyReply : IllegalStateException("Model offline không trả bản dịch.")
+
 /** This route never calls downloadModelIfNeeded or any cloud translator during processing. */
 class VideoOfflineTranslator : AutoCloseable {
     private val client = lazy { Translation.getClient(TranslatorOptions.Builder()
@@ -29,7 +35,8 @@ class VideoOfflineTranslator : AutoCloseable {
             override(text)
         }
         currentCoroutineContext().ensureActive()
-        require(result.isNotBlank()){ "Model offline không trả bản dịch." };return result.trim()
+        if (result.isBlank()) throw VideoOfflineEmptyReply()
+        return result.trim()
     }
     override fun close() { if (client.isInitialized()) translator.close() }
     companion object {
@@ -48,7 +55,34 @@ class VideoOfflineTranslator : AutoCloseable {
 
 private val subtitleLineBreak = Regex("\\s*\\n\\s*")
 
-internal suspend fun VideoOfflineTranslator.translateSubtitle(source: String, glossary: String, reusableDraft: String? = null): String {
-    val raw = reusableDraft ?: translate(source.replace(subtitleLineBreak, " "))
-    return StandaloneTranslator.applyGlossaryPostProcess(listOf(source), listOf(raw), glossary, enrichWithBank = false).single()
+private val decorativeEdges = setOf('-', '‐', '–', '—', ',', '，', '、')
+
+internal suspend fun VideoOfflineTranslator.translateSubtitle(
+    source: String, glossary: String, reusableDraft: String? = null
+): String? {
+    val raw = reusableDraft ?: run {
+        val input = source.replace(subtitleLineBreak, " ")
+        try {
+            translate(input)
+        } catch (_: VideoOfflineEmptyReply) {
+            // For one Han character, retry once without surrounding separators. Keep the
+            // actual character, including names/homophones, and the original cue intact.
+            val core = input.trim { it.isWhitespace() || it in decorativeEdges }
+            if (core == input.trim() || core.codePointCount(0, core.length) != 1 ||
+                Character.UnicodeScript.of(core.codePointAt(0)) != Character.UnicodeScript.HAN) return null
+            try {
+                translate(core)
+            } catch (_: VideoOfflineEmptyReply) {
+                return null
+            }
+        }
+    }
+    return StandaloneTranslator.applyGlossaryPostProcess(listOf(source), listOf(raw), glossary, enrichWithBank = false)
+        .single().takeIf { it.isNotBlank() && it.length <= 8000 }
 }
+
+internal fun VideoCue.withOfflineTranslation(value: String?): VideoCue = if (value == null) copy(
+    error = "Model offline không trả bản dịch cho câu này. Hãy bổ sung bản dịch.",
+    qualityFlags = (qualityFlags + OFFLINE_EMPTY_TRANSLATION).distinct()
+) else copy(translation = value, localDraft = value, draftVi = value, refinementState = "",
+    model = VideoOfflineTranslator.MODEL, error = "", qualityFlags = qualityFlags - OFFLINE_EMPTY_TRANSLATION)

@@ -131,6 +131,34 @@ class VideoOfflineOcrOverlapTest {
         println("Offline sequential fixture: 0 of 4 translations committed before OCR EOS; 4 NMT requests; no cloud requests")
     }
 
+    @Test fun emptyEarlyReplyIsSavedAndTheFollowingCueTranslatesBeforeEos() = runBlocking {
+        val p = project()
+        val batch = batch(p)
+        val calls = Collections.synchronizedList(mutableListOf<String>())
+        withFakeNmt({ text -> calls += text; if (text == FIRST) "" else translated(text) }) {
+            VideoDecoder.overrideDraftScanForTest = { _, _, checkpoint ->
+                val timeline = populatedTimeline()
+                checkpoint(1_801L, timeline.cues.toList(), timeline.snapshot())
+                durablePrefix(p, timeline, checkpoint, setOf(SECOND))
+                val inFlight = store.load(p.id)
+                assertTrue(inFlight.scanMs < p.durationMs)
+                assertEquals("", inFlight.cues.first().translation)
+                assertTrue(OFFLINE_EMPTY_TRANSLATION in inFlight.cues.first().qualityFlags)
+                assertEquals(listOf(FIRST, SECOND), calls.toList())
+                timeline.finishAtValidatedEnd(p.durationMs, 1_600L).also {
+                    checkpoint(p.durationMs, it, timeline.snapshot())
+                }
+            }
+            runBatch(batch)
+        }
+        val saved = store.load(p.id)
+        assertEquals(listOf(FIRST, SECOND, FIRST, UNSTABLE, OPEN), calls)
+        assertEquals(3, VideoStageProgress.translatedCueCount(saved))
+        assertEquals(OFFLINE_EMPTY_TRANSLATION, saved.pipeline.task(BatchPipelineStage.TRANSLATE).errorCode)
+        assertFalse(store.exportFile(p.id, "srt").exists())
+        println("Offline overlap: empty reply saved for the first cue and the second translation committed before OCR EOS")
+    }
+
     @Test fun redeliveryUsesDurableDraftsAndOmitsApprovedCues() = runBlocking {
         val approved = VideoCue("approved", 0, 90, "已经审核", "Tôi đã duyệt", approved = true,
             origin = "OCR", model = "user-edited", rawZh = "已经审核", correctedZh = "已经审核",

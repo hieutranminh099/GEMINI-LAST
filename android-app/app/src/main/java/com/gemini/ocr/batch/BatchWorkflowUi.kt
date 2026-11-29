@@ -1,6 +1,7 @@
 package com.gemini.ocr.batch
 
 import com.gemini.ocr.video.BatchPipelineStage
+import com.gemini.ocr.video.OFFLINE_EMPTY_TRANSLATION
 
 import com.gemini.ocr.video.VideoProject
 import com.gemini.ocr.video.VideoSourceMode
@@ -55,7 +56,23 @@ object BatchWorkflowUi {
 
     internal fun episodeState(item: BatchItem, project: VideoProject?): String =
         if (project != null && awaitingOcrCompletion(project)) project.pipeline.task(BatchPipelineStage.EXTRACT).status
+        else if (project != null && resolvedOfflineFailure(item, project)) "DONE"
         else item.state
+
+    internal fun afterOfflineEdits(batch: BatchProject, projects: List<VideoProject>): BatchProject {
+        if (batch.state != "FAILED" || batch.delivery != BatchDelivery.SOURCE_LIBRARY || batch.items.isEmpty()) return batch
+        val videos = projects.associateBy { it.id }
+        if (batch.items.none { item -> videos[item.projectId]?.let { resolvedOfflineFailure(item, it) } == true } ||
+            batch.items.any { item -> videos[item.projectId]?.let { VideoStageProgress.completed(it, BatchPipelineStage.FINISH) } != true }) return batch
+        return batch.copy(state = "REVIEW", currentStage = BatchPipelineStage.FINISH,
+            items = batch.items.map { it.copy(state = "DONE", stage = BatchPipelineStage.FINISH,
+                stageStatus = "COMPLETE", error = "", errorCode = "") },
+            message = "Đã bổ sung đủ bản dịch và lưu phụ đề. Có thể kiểm tra và xuất.")
+    }
+
+    private fun resolvedOfflineFailure(item: BatchItem, project: VideoProject): Boolean =
+        (item.errorCode == OFFLINE_EMPTY_TRANSLATION || item.error.contains("Model offline không trả bản dịch")) &&
+            VideoStageProgress.completed(project, BatchPipelineStage.FINISH)
 
     fun progress(batch: BatchProject, projects: List<VideoProject>): Float {
         if (batch.items.isEmpty()) return 0f
@@ -64,7 +81,7 @@ object BatchWorkflowUi {
             if (video != null && awaitingOcrCompletion(video)) {
                 // While cues are accumulating, translation of the saved prefix does not advance a finished stage.
                 VideoStageProgress.percent(video, BatchPipelineStage.EXTRACT).coerceAtMost(99) / 500f
-            } else if (item.state == "DONE" && (video == null || VideoStageProgress.completed(video, BatchPipelineStage.FINISH))) 1f
+            } else if (episodeState(item, video) == "DONE" && (video == null || VideoStageProgress.completed(video, BatchPipelineStage.FINISH))) 1f
             else if (video != null && video.pipeline.version > 0) {
                 val completed = BatchPipelineStage.entries.count { VideoStageProgress.completed(video, it) } / 5f
                 val task = video.pipeline.task(video.pipeline.currentStage)
@@ -131,6 +148,7 @@ object BatchWorkflowUi {
         "ASR_UNAVAILABLE" -> "Chưa đối chiếu âm thanh"
         "POLISH_UNCERTAIN" -> "Chưa đủ ngữ cảnh để hiệu đính"
         "POLISH_NEEDS_REVIEW" -> "Bản hiệu đính cần kiểm tra"
+        OFFLINE_EMPTY_TRANSLATION -> "Chưa có bản dịch trên máy"
         "NEEDS_REVIEW" -> "Cần đối chiếu lại"
         else -> "Câu cần xem lại"
     }

@@ -65,6 +65,30 @@ class VideoResponseDiagnosticsTest {
         assertEquals(listOf("fixture-1"), good.missingIds)
     }
 
+    @Test fun rejectsRepeatedJsonMembersAndTrailingContentBeforeMappingIds() {
+        val repeatedId = """{"translations":[{"id":"fixture-0","\u0069d":"fixture-1","translation":"Xin chào"}]}"""
+        for (finish in listOf("STOP", "MAX_TOKENS")) {
+            failure(envelope(repeatedId, finish), VideoResponseFailureReason.DUPLICATE_ID)
+        }
+        val competingLists = """{"translations":[],"translations":[{"id":"fixture-0","translation":"Xin chào"}]}"""
+        failure(envelope(competingLists), VideoResponseFailureReason.SCHEMA)
+        failure(envelope(rows("fixture-0") + " text after JSON"), VideoResponseFailureReason.JSON_SYNTAX)
+        failure(envelope(rows("fixture-0").replace("\"id\"", "id")), VideoResponseFailureReason.JSON_SYNTAX)
+        failure(envelope(rows("fixture-0").replace("fixture-0", "fixtur\\e-0")), VideoResponseFailureReason.JSON_SYNTAX)
+        failure(envelope(rows("fixture-0")) + " text after JSON", VideoResponseFailureReason.ENVELOPE)
+    }
+
+    @Test fun declaredCutoffRejectsExposedDuplicateOrForeignIdInTheUnclosedRow() {
+        val prefix = """{"translations":[{"id":"fixture-2","translation":"Xin chào"},"""
+        fun cut(id: String) = envelope(prefix + """{"id":"$id","translation":"dở""", "MAX_TOKENS")
+        failure(cut("fixture-2"), VideoResponseFailureReason.DUPLICATE_ID)
+        failure(cut("foreign-id"), VideoResponseFailureReason.UNKNOWN_ID)
+        val result = VideoTranslationClient.parseResponse(cut("fixture-1"), batch(), "", "fixture-model")
+        assertTrue(result.truncated)
+        assertEquals(mapOf("fixture-2" to "Xin chào"), result.accepted)
+        assertEquals(listOf("fixture-0", "fixture-1"), result.missingIds)
+    }
+
     @Test fun smallFullDialogueRequestsConstrainOnlyTargetIdsAndLargeLegacyPlansKeepCompactSchema() {
         for (count in listOf(1, 16, 64, 65, 1000)) {
             val plan = batch(count)

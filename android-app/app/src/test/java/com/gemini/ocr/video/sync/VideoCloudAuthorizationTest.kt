@@ -1,6 +1,7 @@
 package com.gemini.ocr.video.sync
 
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
@@ -9,7 +10,10 @@ import androidx.work.WorkManager
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.Status
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -35,8 +39,8 @@ class VideoCloudAuthorizationTest {
     }
     @After fun close(){server.shutdown()}
     @Suppress("DEPRECATION")
-    private fun result(scopes:List<String> = listOf(VideoCloudSync.APPDATA_SCOPE),token:String?="offline-test-token")=
-        AuthorizationResult(null,token,null,scopes,null,null)
+    private fun result(scopes: List<String> = listOf(VideoCloudSync.APPDATA_SCOPE), token: String? = "offline-test-token",
+                       pending: PendingIntent? = null) = AuthorizationResult(null, token, null, scopes, null, pending)
     private fun sync(decoder:(Intent)->AuthorizationResult = {result()})=
         VideoCloudSync(context,userInfoUrl=server.url("/userinfo"),authorizationResultFromIntent=decoder)
     private suspend fun failure(block:suspend ()->Unit):IOException {
@@ -97,7 +101,7 @@ class VideoCloudAuthorizationTest {
         assertTrue(error.message.orEmpty().contains("USERINFO_HTTP_403"))
         assertFalse(error.message.orEmpty().contains("private-debug-body"))
         assertEquals("previous@example.com",sync.state.value.accountEmail)
-        assertTrue(sync.state.value.authorizationRequired)
+        assertFalse(sync.state.value.authorizationRequired)
     }
     @Test fun malformedUserinfoCannotCommitAnAccount()=runBlocking {
         server.enqueue(MockResponse().setBody("""{"sub":"not-an-email"}"""))
@@ -105,6 +109,150 @@ class VideoCloudAuthorizationTest {
         assertTrue(failure{sync.completeAuthorization(Intent())}.message.orEmpty().contains("USERINFO_INVALID"))
         assertTrue(sync.state.value.accountEmail.isBlank())
     }
+    @Test fun internalCallbackErrorIsAmbiguousAndKeepsPreviousConsent() = runBlocking {
+        rememberPreviousAccount()
+        val sync = sync { throw ApiException(Status(8, "private-provider-detail")) }
+        val playback = sync.playbackAccountGuard("previous@example.com")
+        val error = failure { sync.completeAuthorization(Intent(), Activity.RESULT_CANCELED) }
+        assertTrue(error.message.orEmpty().contains("callback/8"))
+        assertTrue(error.message.orEmpty().contains("chưa xác định nguyên nhân"))
+        assertFalse(error.message.orEmpty().contains("private-provider-detail"))
+        assertNull(error.cause)
+        assertEquals("previous@example.com", sync.state.value.accountEmail)
+        assertTrue(sync.state.value.enabled)
+        assertFalse(sync.state.value.authorizationRequired)
+        playback()
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun cancelledActivityNeverVerifiesEvenWhenIntentLooksSuccessful() = runBlocking {
+        rememberPreviousAccount()
+        val sync = sync()
+        val error = failure { sync.completeAuthorization(Intent(), Activity.RESULT_CANCELED) }
+        assertTrue(error.message.orEmpty().contains("CANCELLED_0"))
+        assertEquals("previous@example.com", sync.state.value.accountEmail)
+        assertTrue(sync.state.value.enabled)
+        assertFalse(sync.state.value.authorizationRequired)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun verifiedSwitchChangesAccountWithoutTransferringUploadConsent() = runBlocking {
+        rememberPreviousAccount()
+        server.enqueue(MockResponse().setBody("""{"email":"next@example.com"}"""))
+        val sync = sync()
+        val oldPlayback = sync.playbackAccountGuard("previous@example.com")
+        sync.completeAuthorization(Intent())
+        assertEquals("next@example.com", sync.state.value.accountEmail)
+        assertFalse(sync.state.value.enabled)
+        assertFalse(sync.state.value.authorizationRequired)
+        try { oldPlayback(); fail("Previous playback session must be invalidated") }
+        catch (error: DrivePlaybackException) { assertEquals(DrivePlaybackFailure.ACCOUNT, error.failure) }
+    }
+
+    @Test fun rejectedDriveTokenIsClearedAndRefreshedExactlyOnce() = runBlocking {
+        rememberPreviousAccount()
+        server.enqueue(MockResponse().setResponseCode(401))
+        server.enqueue(MockResponse().setBody("""{"files":[]}"""))
+        val cleared = mutableListOf<String>()
+        var requests = 0
+        val sync = VideoCloudSync(context, driveApi = server.url("/drive/v3/"),
+            requestAuthorization = { request ->
+                assertEquals("previous@example.com", request.account?.name)
+                assertEquals(setOf(VideoCloudSync.APPDATA_SCOPE, "openid", "email"),
+                    request.requestedScopes.map { it.scopeUri }.toSet())
+                result(token = "fake-token-${++requests}")
+            }, clearRejectedToken = { cleared += it })
+        assertTrue(sync.listCloud().isEmpty())
+        assertEquals(2, requests)
+        assertEquals(listOf("fake-token-1"), cleared)
+        assertEquals("Bearer fake-token-1", server.takeRequest().getHeader("Authorization"))
+        assertEquals("Bearer fake-token-2", server.takeRequest().getHeader("Authorization"))
+        assertEquals("previous@example.com", sync.state.value.accountEmail)
+        assertFalse(sync.state.value.authorizationRequired)
+        assertFalse(context.getSharedPreferences("video-google-sync", Context.MODE_PRIVATE).all.values
+            .any { it.toString().contains("fake-token") })
+    }
+
+    @Test fun repeated401RequiresExplicitAuthorizationAndStopsFurtherRequests() = runBlocking {
+        rememberPreviousAccount()
+        repeat(2) { server.enqueue(MockResponse().setResponseCode(401)) }
+        var requests = 0
+        var clears = 0
+        val sync = VideoCloudSync(context, driveApi = server.url("/drive/v3/"),
+            requestAuthorization = { result(token = "fixture-${++requests}") }, clearRejectedToken = { clears++ })
+        assertTrue(failure { sync.listCloud() } is DriveAuthorizationRequired)
+        assertTrue(sync.state.value.authorizationRequired)
+        assertTrue(sync.state.value.enabled)
+        assertTrue(failure { sync.listCloud() } is DriveAuthorizationRequired)
+        assertEquals(2, requests)
+        assertEquals(1, clears)
+        assertEquals(2, server.requestCount)
+        assertTrue(sync.runQueued("unread-while-auth-required", "previous@example.com"))
+    }
+
+    @Test fun offlineRefreshRetainsVerifiedAccountAndDoesNotRequireConsent() = runBlocking {
+        rememberPreviousAccount()
+        val sync = VideoCloudSync(context, driveApi = server.url("/drive/v3/"),
+            requestAuthorization = { throw ApiException(Status(7, "private-network-error")) })
+        val error = failure { sync.listCloud() }
+        assertTrue(error.message.orEmpty().contains("refresh/7"))
+        assertFalse(error.message.orEmpty().contains("private-network-error"))
+        assertEquals("previous@example.com", sync.state.value.accountEmail)
+        assertTrue(sync.state.value.enabled)
+        assertFalse(sync.state.value.authorizationRequired)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun missingDriveGrantOnSilentRefreshStopsBeforeNetwork() = runBlocking {
+        rememberPreviousAccount()
+        var requests = 0
+        val sync = VideoCloudSync(context, driveApi = server.url("/drive/v3/"),
+            requestAuthorization = { requests++; result(scopes = listOf("openid", "email")) })
+        assertTrue(failure { sync.listCloud() } is DriveAuthorizationRequired)
+        assertTrue(sync.state.value.authorizationRequired)
+        assertEquals("previous@example.com", sync.state.value.accountEmail)
+        assertEquals(1, requests)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun lateTokenFromPreviousAccountCannotReachDriveAfterAccountSwitch() = runBlocking {
+        rememberPreviousAccount()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val sync = VideoCloudSync(context, driveApi = server.url("/drive/v3/"), requestAuthorization = {
+            entered.complete(Unit)
+            release.await()
+            result()
+        })
+        val oldOperation = async { failure { sync.listCloud() } }
+        withTimeout(5_000) { entered.await() }
+        sync.rememberVerifiedAccount("next@example.com")
+        release.complete(Unit)
+        assertTrue(oldOperation.await() is DriveAccountChanged)
+        assertEquals("next@example.com", sync.state.value.accountEmail)
+        assertFalse(sync.state.value.authorizationRequired)
+        assertFalse(sync.state.value.enabled)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun lateConsentAfterDisconnectCannotRebindTheDevice() = runBlocking {
+        rememberPreviousAccount()
+        val pending = PendingIntent.getActivity(context, 41, Intent(), PendingIntent.FLAG_IMMUTABLE)
+        val sync = VideoCloudSync(context, userInfoUrl = server.url("/userinfo"),
+            authorizationResultFromIntent = { result() }, requestAuthorization = { result(pending = pending) })
+        assertEquals(pending, sync.authorize())
+        sync.disconnect()
+        assertTrue(failure { sync.completeAuthorization(Intent()) } is DriveAccountChanged)
+        assertTrue(sync.state.value.accountEmail.isBlank())
+        assertFalse(sync.state.value.enabled)
+        assertEquals(0, server.requestCount)
+    }
+
+    private fun rememberPreviousAccount() {
+        context.getSharedPreferences("video-google-sync", Context.MODE_PRIVATE).edit()
+            .putString("account", "previous@example.com").putBoolean("enabled", true).commit()
+    }
+
     @Test fun oversizedUserinfoIsRejectedBeforeAccountCommit()=runBlocking {
         server.enqueue(MockResponse().setBody("x".repeat(65537)))
         val sync=sync()
