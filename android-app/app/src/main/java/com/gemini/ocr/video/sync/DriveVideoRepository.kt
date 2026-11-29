@@ -56,7 +56,8 @@ internal class DriveVideoRepository(
     private val gate:suspend()->Unit={},
     private val progressWriterId:String=installationWriterId(context),
     private val refreshPlaybackToken:(suspend (String)->String)?=null,
-    private val playbackAccountGuard:()->Unit={}
+    private val playbackAccountGuard:()->Unit={},
+    private val refreshToken: (suspend (String) -> String)? = null
 ) {
     private val store=VideoStore(context)
     private data class LocalMedia(val role:String,val size:Long,val sha:String,val mime:String,val open:()->InputStream)
@@ -484,6 +485,7 @@ internal class DriveVideoRepository(
     private suspend fun delete(id:String){validId(id);read(Request.Builder().url(api.newBuilder().addPathSegment("files").addPathSegment(id).build()).delete()){checkResponse(it)}}
     private suspend fun jsonRequest(builder:Request.Builder):JSONObject=read(builder){checkResponse(it);JSONObject(readLimited(it,MAX_MANIFEST))}
     private suspend fun <T> read(builder:Request.Builder,block:suspend (Response)->T):T=withContext(Dispatchers.IO){
+        val refresh = refreshPlaybackToken ?: refreshToken
         var access=token();require(access.isNotBlank())
         var refreshed=false
         while(true){
@@ -494,7 +496,7 @@ internal class DriveVideoRepository(
                 val cancellation=launch(start=CoroutineStart.UNDISPATCHED){try{awaitCancellation()}finally{call.cancel()}}
                 try{call.execute().use{response->
                     playbackAccountGuard()
-                    if(response.code==401 && !refreshed && refreshPlaybackToken!=null){retry=true;null}
+                    if(response.code==401 && !refreshed && refresh!=null){retry=true;null}
                     else {
                         if(refreshPlaybackToken!=null && !response.isSuccessful)throw DrivePlaybackException(when(response.code){
                             401->DrivePlaybackFailure.AUTH;403->DrivePlaybackFailure.FORBIDDEN;404->DrivePlaybackFailure.MISSING
@@ -509,7 +511,7 @@ internal class DriveVideoRepository(
                 return@withContext result as T
             }
             refreshed=true
-            access=requireNotNull(refreshPlaybackToken).invoke(access)
+            access=requireNotNull(refresh).invoke(access)
             require(access.isNotBlank())
         }
         @Suppress("UNREACHABLE_CODE") error("Unreachable")
@@ -552,3 +554,4 @@ internal class DriveVideoRepository(
 }
 
 internal class DriveAuthorizationRequired:IOException("Cần kết nối lại tài khoản Google để đồng bộ.")
+internal class DriveAccountChanged:IOException("Tài khoản Google đã thay đổi. Hãy thực hiện lại thao tác trên tài khoản đang chọn.")

@@ -1,6 +1,8 @@
 package com.gemini.ocr.video
 
 import android.content.Context
+import android.util.JsonReader
+import android.util.JsonToken
 import com.gemini.ocr.settings.AppSettings
 
 import com.gemini.ocr.network.GeminiGenerationMetrics
@@ -15,6 +17,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.io.StringReader
 import java.util.concurrent.TimeUnit
 
 /** Official video text requests use IDs, while Live keeps its existing response contract. */
@@ -166,7 +170,8 @@ internal class VideoTranslationClient(private val context: Context? = null) {
                 reason = VideoResponseFailureReason.SIZE_LIMIT
                 require(if(batch.fullDialogue)body.toByteArray(Charsets.UTF_8).size<=2*1024*1024 else body.length<=512*1024)
                 reason = VideoResponseFailureReason.ENVELOPE
-                val root = JSONObject(body)
+                checkJsonStringEncoding(body)
+                val root = strictJsonObject(body)
                 if (root.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
                         .let { it.isNotBlank() && it != "BLOCK_REASON_UNSPECIFIED" })
                     throw VideoApiException("TEXT_BLOCKED", detail = "Dịch vụ từ chối nhóm nội dung; bản dịch trước được giữ.")
@@ -189,13 +194,13 @@ internal class VideoTranslationClient(private val context: Context? = null) {
                 } }
                 require(raw.isNotBlank() || allowEmptyCutoff)
                 reason = VideoResponseFailureReason.JSON_SYNTAX
-                val rows = if (allowEmptyCutoff && raw.isBlank()) JSONArray() else responseRows(raw,truncated)
+                val sources = batch.cueIds.zip(batch.texts).toMap()
+                val rows = if (allowEmptyCutoff && raw.isBlank()) JSONArray() else responseRows(raw, truncated, sources.keys)
                 reason = VideoResponseFailureReason.SCHEMA
                 require(rows.length() <= batch.cueIds.size)
                 val seen = HashSet<String>()
                 val accepted = linkedMapOf<String, String>()
                 val terms = PhoneTranslationCache.parseGlossary(glossary)
-                val sources=batch.cueIds.zip(batch.texts).toMap()
                 for (index in 0 until rows.length()) {
                     val row = rows.getJSONObject(index)
                     val id = row.get("id") as? String ?: error("Invalid ID type")
@@ -228,11 +233,80 @@ internal class VideoTranslationClient(private val context: Context? = null) {
 
         private class InvalidResponsePart(val reason: VideoResponseFailureReason) : Exception()
 
+        /** JSONObject accepts relaxed syntax, trailing content and repeated member names. */
+        private fun strictJsonObject(text: String): JSONObject {
+            JsonReader(StringReader(text)).use { reader ->
+                require(reader.peek() == JsonToken.BEGIN_OBJECT)
+                reader.consumeJsonValue()
+                require(reader.peek() == JsonToken.END_DOCUMENT)
+            }
+            return JSONObject(text)
+        }
+
+        private fun checkJsonStringEncoding(text: String) {
+            // Android JsonReader decodes some invalid string escapes even in non-lenient mode.
+            var quoted = false
+            var escaped = false
+            var hexDigits = 0
+            for (char in text) when {
+                hexDigits > 0 -> {
+                    require(char in '0'..'9' || char in 'a'..'f' || char in 'A'..'F')
+                    hexDigits--
+                }
+                escaped -> {
+                    require(char in "\"\\/bfnrtu")
+                    if (char == 'u') hexDigits = 4
+                    escaped = false
+                }
+                char == '"' -> quoted = !quoted
+                quoted -> {
+                    require(char >= ' ')
+                    escaped = char == '\\'
+                }
+            }
+        }
+
+        private fun JsonReader.consumeJsonValue(depth: Int = 0, onRootId: ((String) -> Unit)? = null) {
+            require(depth <= 32)
+            when (peek()) {
+                JsonToken.BEGIN_OBJECT -> {
+                    beginObject()
+                    val names = HashSet<String>()
+                    while (hasNext()) {
+                        val name = nextName()
+                        if (!names.add(name)) throw InvalidResponsePart(
+                            if (name == "id") VideoResponseFailureReason.DUPLICATE_ID else VideoResponseFailureReason.SCHEMA)
+                        if (onRootId != null && name == "id") {
+                            if (peek() != JsonToken.STRING) throw InvalidResponsePart(VideoResponseFailureReason.SCHEMA)
+                            onRootId(nextString())
+                        } else consumeJsonValue(depth + 1)
+                    }
+                    endObject()
+                }
+                JsonToken.BEGIN_ARRAY -> {
+                    beginArray()
+                    while (hasNext()) consumeJsonValue(depth + 1)
+                    endArray()
+                }
+                JsonToken.STRING, JsonToken.NUMBER -> nextString()
+                JsonToken.BOOLEAN -> nextBoolean()
+                JsonToken.NULL -> nextNull()
+                else -> throw InvalidResponsePart(VideoResponseFailureReason.JSON_SYNTAX)
+            }
+        }
+
         /** Only a provider-declared token cutoff permits accepting complete prefix objects.
          * No guessed IDs, string repair, prose extraction or salvage of malformed complete rows. */
-        private fun responseRows(raw:String,truncated:Boolean):JSONArray {
+        private fun responseRows(raw: String, truncated: Boolean, targetIds: Set<String>): JSONArray {
             val json=VideoApiRecovery.jsonText(raw)
-            val complete = runCatching { JSONObject(json) }.getOrNull()
+            // Also validate what is visible in a cut-off tail before salvaging complete rows.
+            checkJsonStringEncoding(json)
+            val complete = try { strictJsonObject(json) }
+            catch (error: InvalidResponsePart) { throw error }
+            catch (error: Exception) {
+                if (!truncated) throw error
+                null
+            }
             if (complete != null) return complete.optJSONArray("translations")
                 ?: throw InvalidResponsePart(VideoResponseFailureReason.SCHEMA)
             if (!truncated) throw InvalidResponsePart(VideoResponseFailureReason.JSON_SYNTAX)
@@ -255,8 +329,22 @@ internal class VideoTranslationClient(private val context: Context? = null) {
                     if(string){if(escaped)escaped=false else if(c=='\\')escaped=true else if(c=='\"')string=false}
                     else when(c){'\"'->string=true;'{'->depth++;'}'->{depth--;if(depth==0)break}}
                 }
-                if(depth!=0 || string)return rows // the final incomplete object is not evidence
-                rows.put(JSONObject(json.substring(start,position)))
+                val row = json.substring(start, position)
+                if (depth != 0 || string) {
+                    // A cut row cannot be committed, but its already-complete ID can expose
+                    // an ambiguous response. Reject that evidence before saving earlier rows.
+                    try {
+                        JsonReader(StringReader(row)).use { reader ->
+                            reader.consumeJsonValue { id ->
+                                if (id !in targetIds) throw InvalidResponsePart(VideoResponseFailureReason.UNKNOWN_ID)
+                                if ((0 until rows.length()).any { rows.getJSONObject(it).opt("id") == id })
+                                    throw InvalidResponsePart(VideoResponseFailureReason.DUPLICATE_ID)
+                            }
+                        }
+                    } catch (_: IOException) { /* An unfinished value cannot be committed. */ }
+                    return rows
+                }
+                rows.put(strictJsonObject(row))
                 while(position<json.length && json[position].isWhitespace())position++
                 if(position==json.length)return rows
                 if(json[position]==']')continue

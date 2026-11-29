@@ -49,6 +49,18 @@ internal class VideoBatchOcrReuse private constructor(
         private const val SCHEMA = 2
         private const val MAX_BYTES = 32 * 1024 * 1024
 
+        /** The existing receipt proves which media was read for this project's validated OCR. */
+        fun attestedSourceHash(context: Context, project: VideoProject): String? = optional {
+            val store = VideoStore(context)
+            val batch = owner(store, project.id) ?: return@optional null
+            val atomic = receipt(store, project.id)
+            if (atomic.baseFile.length() !in 1L..MAX_BYTES.toLong()) return@optional null
+            val saved = JSONObject(atomic.openRead().bufferedReader(Charsets.UTF_8).use { it.readText() })
+            if (saved.optInt("schema") != SCHEMA || saved.optString("owner") != batch ||
+                saved.optLong("durationMs") != project.durationMs) return@optional null
+            saved.optString("sha256").takeIf { it.matches(Regex("[0-9a-f]{64}")) }
+        }
+
         /** Only fresh explicit OCR jobs with a same-size, same-duration peer spend time hashing. */
         suspend fun prepare(context: Context, project: VideoProject, gate: suspend () -> Unit): VideoBatchOcrReuse? {
             if (project.sourceMode != VideoSourceMode.OCR || project.scanMs != 0L || project.cues.isNotEmpty()) return null

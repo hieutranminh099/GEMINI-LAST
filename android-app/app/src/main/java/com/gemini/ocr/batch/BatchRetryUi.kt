@@ -25,6 +25,7 @@ import com.gemini.ocr.video.VideoProject
 import com.gemini.ocr.video.VideoTranslationMode
 import com.gemini.ocr.video.VideoTranslationPlan
 import com.gemini.ocr.video.VideoResponseFailureReason
+import com.gemini.ocr.video.VideoSourceRecovery
 import kotlinx.coroutines.delay
 import java.text.DateFormat
 import java.util.Date
@@ -167,6 +168,8 @@ internal fun batchRetryGuidance(item: BatchItem, project: VideoProject?): BatchR
             "Không tìm thấy dịch vụ Gemini đã chọn" to "Kiểm tra lựa chọn mô hình và quyền truy cập trong Tùy chỉnh, rồi bấm Tiếp tục."
         code == "OFFLINE_MODEL_MISSING" || message.contains("thiếu model offline", true) ->
             "Thiếu gói dịch trên máy" to "Vào Thiết lập phụ đề, chuẩn bị gói dịch rồi bấm Tiếp tục."
+        code == "OFFLINE_EMPTY_TRANSLATION" || message.contains("Model offline không trả bản dịch") ->
+            "Một số câu chưa có bản dịch trên máy" to "Mở câu cần bổ sung hoặc bấm Tiếp tục để thử phần còn thiếu."
         code == "ASR_MODEL_MISSING" ->
             "Thiếu gói nhận diện giọng nói" to "Vào Nguồn phụ đề để tải gói tiếng Trung, rồi tiếp tục từ mốc đã lưu."
         code == "ASR_ABI_UNSUPPORTED" ->
@@ -179,8 +182,8 @@ internal fun batchRetryGuidance(item: BatchItem, project: VideoProject?): BatchR
             "Chưa đọc được âm thanh" to "Kiểm tra tệp video hoặc chọn phụ đề có sẵn trong Thiết lập video."
         code == "STORAGE_FULL" ->
             "Thiết bị thiếu chỗ trống" to "Giải phóng bộ nhớ lưu trữ rồi bấm Tiếp tục. Tiến độ đã lưu được giữ."
-        code == "SOURCE_PERMISSION" ->
-            "Ứng dụng chưa đọc được tệp nguồn" to "Kiểm tra quyền truy cập tệp và tệp còn ở vị trí đã chọn, rồi bấm Tiếp tục."
+        code in VideoSourceRecovery.failureCodes ->
+            "Ứng dụng chưa đọc được video nguồn" to "Kiểm tra quyền truy cập tệp. Mở video bị lỗi để chọn đúng bản gốc hoặc dùng bản Drive nếu có. Phụ đề và tiến độ đã lưu được giữ."
         code.startsWith("ROI_") || code == "OCR_NO_SUBTITLES" ->
             "Cần kiểm tra nguồn phụ đề" to "Mở Thiết lập video để kiểm tra vùng chữ hoặc chọn nguồn phụ đề khác."
         code.startsWith("FRAME_") ->

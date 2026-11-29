@@ -12,4 +12,8 @@ Với video gốc, `VideoPreview` dùng timeline và kiểu phụ đề đã lư
 
 Kiểm thử JVM dùng `DriveRangeDataSourceTest`, `DriveMovieRepositoryTest`, `DriveProgressiveMp4Test`, `MovieCloudPlaybackUiTest`, `MoviePlaybackProgressGuardTest`, `VideoPreviewViewTest` và `VideoSubtitleClockTest`. Ca MP4 dùng bộ đọc container của Media3 và máy chủ HTTP giả lập để đọc mẫu video, tua theo byte và xác minh giới hạn từng đoạn. Kiểm thử trên thiết bị cần phim tổng hợp đã đồng bộ qua tài khoản thử nghiệm. Xem cả hai dạng phim, tua tới các cue ngắn, đổi tốc độ, vào toàn màn hình, tạm dừng, mở lại trên thiết bị thứ hai, rồi thử mất mạng và chuyển tài khoản. Kết quả thực chạy được ghi trong báo cáo bàn giao.
 
+Kết nối Google Drive dùng lựa chọn tài khoản và grant `drive.appdata` đã xác minh. Hủy cửa sổ hoặc gặp lỗi khi chọn tài khoản giữ phiên và lựa chọn sao lưu đã có. Mã `callback/8` là lỗi nội bộ do Google báo. Phản hồi này thiếu bằng chứng để xác định cấu hình OAuth, kết nối hay nguyên nhân thiết bị cụ thể. Thử lại từ màn chọn tài khoản. Mã `callback/10` có hướng dẫn kiểm tra cấu hình Android OAuth của APK.
+
+Đối với danh mục và sao lưu, 401 cho phép làm mới token một lần cho yêu cầu đó. 401 lặp lại hoặc thiếu grant chặn tự thử cho đến khi người dùng xác minh lại kết nối. Lỗi tạm thời của sao lưu có tối đa ba lượt chạy trên mỗi tác vụ hàng đợi. Sau khi đổi tài khoản đã xác minh, tác vụ từ phiên cũ dừng và quyền tự sao lưu của tài khoản mới cần được chọn riêng.
+
 [Google Drive API về đọc từng phần](https://developers.google.com/workspace/drive/api/guides/manage-downloads#partial_download) · [Google AuthorizationClient](https://developers.google.com/android/reference/com/google/android/gms/auth/api/identity/AuthorizationClient)

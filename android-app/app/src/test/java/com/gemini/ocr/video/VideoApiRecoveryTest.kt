@@ -11,6 +11,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -24,6 +29,28 @@ import java.util.concurrent.atomic.AtomicLong
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28])
 class VideoApiRecoveryTest {
+    @Test fun localHttp429RetainsHeadersAndDoesNotInventQuotaEvidenceForAnInterruptedBody() = runBlocking {
+        val rpc = """{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"7.25s"}]}}"""
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "2").setBody(rpc))
+            server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "9").setBody(rpc)
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
+            val client = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+            val request = Request.Builder().url(server.url("/fixture")).build()
+            for (expectedWait in listOf(7_250L, 9_000L)) {
+                val failure = runCatching { VideoApiRecovery.exchange(client, request, batchQuota = true) }
+                    .exceptionOrNull() as VideoApiException
+                assertEquals(429, failure.httpStatus)
+                assertEquals("API_RATE_LIMIT", failure.code)
+                assertEquals(VideoQuotaKind.UNKNOWN, failure.quotaKind)
+                assertEquals(expectedWait, failure.retryAfterMs)
+                assertTrue(failure.failedAtMs > 0)
+                assertFalse(failure.fromSavedFailure)
+            }
+            assertEquals(2, server.requestCount)
+        }
+    }
+
     @Test fun batchQuotaHonorsProviderWindowAcrossQueuedVideoAndRestartWithoutMoreCalls() = runBlocking {
         var now = 1_000L
         var stored: VideoApiException? = null

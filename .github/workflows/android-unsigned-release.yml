@@ -1,0 +1,104 @@
+name: Android unsigned release APK
+
+on:
+  push:
+    branches: [codex/android-stability-release]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-unsigned-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unsigned-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Android SDK and pinned ASR library
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" || ! -x "$ANDROID_HOME/build-tools/35.0.0/aapt" ]]; then
+            sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            "$sdkmanager" --licenses < <(yes) >/dev/null
+            "$sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0' < <(yes)
+          fi
+          python3 scripts/setup_android_asr.py
+      - name: Build unsigned release
+        working-directory: android-app
+        run: bash gradlew --no-daemon --max-workers=2 :app:assembleRelease
+      - name: Verify APK and prepare handoff
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          apk='android-app/app/build/outputs/apk/release/app-release-unsigned.apk'
+          build_tools="$ANDROID_HOME/build-tools/35.0.0"
+          badging="$RUNNER_TEMP/unsigned-apk-badging.txt"
+          "$build_tools/aapt" dump badging "$apk" > "$badging"
+          grep -E "^package: name='com\.gemini\.ocr' versionCode='[0-9]+' versionName='[^']+' " "$badging"
+          grep -Fx "application-label:'Gemini OCR'" "$badging"
+          "$build_tools/aapt" dump permissions "$apk" | grep -Fx "uses-permission: name='android.permission.INTERNET'"
+          if grep -q '^application-debuggable' "$badging"; then
+            echo 'Expected a release APK without the debuggable flag.' >&2
+            exit 1
+          fi
+          if "$build_tools/apksigner" verify "$apk" >/dev/null 2>&1; then
+            echo 'Expected an unsigned APK.' >&2
+            exit 1
+          fi
+          python3 - "$apk" <<'PY'
+          import sys
+          from zipfile import ZipFile
+
+          with ZipFile(sys.argv[1]) as apk:
+              if apk.testzip() is not None:
+                  raise SystemExit("Invalid APK archive")
+              apk.fp.seek(apk.start_dir - 16)
+              if apk.fp.read(16) == b"APK Sig Block 42" or any(
+                  name.startswith("META-INF/") and name.endswith((".SF", ".RSA", ".DSA", ".EC"))
+                  for name in apk.namelist()
+              ):
+                  raise SystemExit("Unexpected signing data in APK")
+          PY
+          handoff="$RUNNER_TEMP/gemini-ocr-unsigned-release"
+          mkdir "$handoff"
+          cp "$apk" "$handoff/Gemini-OCR-release-unsigned.apk"
+          (
+            cd "$handoff"
+            sha256sum Gemini-OCR-release-unsigned.apk > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          {
+            printf 'Commit: %s\n' "$GITHUB_SHA"
+            printf 'Build: bash gradlew --no-daemon --max-workers=2 :app:assembleRelease\n'
+            printf 'Run: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            grep -E '^package: |^application-label:' "$badging"
+          } > "$handoff/BUILD.txt"
+          cat > "$handoff/SIGNING.md" <<'EOF_SIGNING'
+          # Ký APK release trên máy local
+
+          1. Kiểm tra tệp tải xuống bằng `sha256sum -c SHA256SUMS.txt` và đối chiếu commit trong `BUILD.txt`.
+          2. Dùng Android SDK Build Tools và khóa ký hiện có của Gemini OCR để ký `Gemini-OCR-release-unsigned.apk`. Giữ thông tin khóa ký trên máy local.
+          3. Chạy `apksigner verify --print-certs <apk-đã-ký>` và `aapt dump badging <apk-đã-ký>` để kiểm tra chữ ký, package `com.gemini.ocr` và versionCode. Đối chiếu SHA-1 và SHA-256 của chứng chỉ với APK đang cài trước khi cập nhật tại chỗ.
+
+          [Định danh Android và ký APK](https://github.com/hieutranminh099/GEMINI-LAST/blob/main/docs/ANDROID_RELEASE_IDENTITY.md)
+          EOF_SIGNING
+      - name: Upload unsigned APK and verification files
+        id: unsigned-apk
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gemini-ocr-unsigned-release-${{ github.sha }}
+          path: ${{ runner.temp }}/gemini-ocr-unsigned-release/
+          if-no-files-found: error
+      - name: Record the download URL
+        env:
+          ARTIFACT_URL: ${{ steps.unsigned-apk.outputs.artifact-url }}
+        run: printf '[Download the unsigned release APK and checksums](%s)\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"

@@ -28,7 +28,6 @@ internal class VideoOfflineOcrDrafts(private val admission: BatchOfflineTextAdmi
                             if (modelReady) for (cue in cues) {
                                 if (foregroundPriority()) break
                                 val value = translator.translateSubtitle(cue.source, glossary)
-                                require(value.isNotBlank() && value.length <= 8000)
                                 results += Translation(cue, value)
                             }
                         } catch (cancel: CancellationException) {
@@ -46,7 +45,7 @@ internal class VideoOfflineOcrDrafts(private val admission: BatchOfflineTextAdmi
         }
     }
 
-    data class Translation(val source: VideoCue, val text: String)
+    data class Translation(val source: VideoCue, val text: String?)
 
     companion object {
         private const val DRAFT = "offline-ocr-draft"
@@ -58,7 +57,7 @@ internal class VideoOfflineOcrDrafts(private val admission: BatchOfflineTextAdmi
 
         fun pending(project: VideoProject): List<VideoCue> = project.cues.asSequence().filter { cue ->
             cue.origin == "OCR" && cue.endMs <= project.scanMs && cue.endMs > cue.startMs && cue.source.isNotBlank() &&
-                !cue.protectedText && cue.translation.isBlank() && cue.qualityFlags.none { it in unsettled } &&
+                !cue.protectedText && cue.translation.isBlank() && !isDraft(cue) && cue.qualityFlags.none { it in unsettled } &&
                 (cue.ocrConfidence == null || cue.ocrConfidence >= .75f)
         }.take(GROUP_SIZE).toList()
 
@@ -82,7 +81,7 @@ internal class VideoOfflineOcrDrafts(private val admission: BatchOfflineTextAdmi
                 when {
                     cue.protectedText -> cue
                     previous != null && sameOccurrence(previous, cue) && previous.version == cue.version &&
-                        previous.correctedZh == cue.correctedZh -> withDraft(cue, previous.translation)
+                        previous.correctedZh == cue.correctedZh -> withDraft(cue, previous.translation.takeIf { it.isNotBlank() })
                     isDraft(cue) -> clearDraft(cue)
                     else -> cue
                 }
@@ -98,14 +97,14 @@ internal class VideoOfflineOcrDrafts(private val admission: BatchOfflineTextAdmi
                 when {
                     cue.protectedText -> cue
                     previous != null && sameOccurrence(previous, cue) ->
-                        withDraft(cue, previous.translation).copy(refinementState = "")
+                        withDraft(cue, previous.translation.takeIf { it.isNotBlank() }).copy(refinementState = "")
                     isDraft(cue) -> clearDraft(cue)
                     else -> cue
                 }
             }
         }
 
-        private fun isDraft(cue: VideoCue) = cue.refinementState == DRAFT && cue.translation.isNotBlank()
+        private fun isDraft(cue: VideoCue) = cue.refinementState == DRAFT
 
         fun needsReconciliation(cue: VideoCue) = !cue.protectedText && isDraft(cue)
 
@@ -113,12 +112,11 @@ internal class VideoOfflineOcrDrafts(private val admission: BatchOfflineTextAdmi
             a.startMs == b.startMs && a.endMs == b.endMs && a.origin == b.origin &&
             a.rawZh.ifBlank { a.source } == b.rawZh.ifBlank { b.source }
 
-        private fun withDraft(cue: VideoCue, text: String) = if (isDraft(cue) && cue.translation == text) cue else cue.copy(
-            translation = text, localDraft = text, draftVi = text, model = VideoOfflineTranslator.MODEL,
-            refinementState = DRAFT, error = ""
-        )
+        private fun withDraft(cue: VideoCue, text: String?): VideoCue =
+            if (isDraft(cue) && cue.translation == text.orEmpty()) cue
+            else cue.withOfflineTranslation(text).copy(refinementState = DRAFT)
 
         private fun clearDraft(cue: VideoCue) = cue.copy(translation = "", localDraft = "", draftVi = "",
-            polishedVi = "", model = "", refinementState = "", error = "")
+            polishedVi = "", model = "", refinementState = "", error = "", qualityFlags = cue.qualityFlags - OFFLINE_EMPTY_TRANSLATION)
     }
 }

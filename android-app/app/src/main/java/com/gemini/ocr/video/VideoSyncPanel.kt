@@ -26,6 +26,7 @@ fun VideoSyncPanel(enabled:Boolean,onRestored:(VideoProject)->Unit) {
     var snapshots by remember{mutableStateOf<List<CloudVideoSnapshot>>(emptyList())}
     var working by remember{mutableStateOf(false)}
     var expanded by rememberSaveable{mutableStateOf(false)}
+    LaunchedEffect(state.accountEmail) { snapshots = emptyList() }
     fun action(block:suspend ()->Unit){scope.launch {
         working=true;notice=""
         try{block()}catch(e:CancellationException){throw e}
@@ -48,7 +49,10 @@ fun VideoSyncPanel(enabled:Boolean,onRestored:(VideoProject)->Unit) {
             Text("Khi bật, video nguồn, phụ đề và cấu hình được lưu riêng trong Drive của tài khoản đã chọn. Đăng nhập cùng tài khoản trên thiết bị khác để tải về và xem. Video lớn dùng dung lượng Drive của bạn.",style=MaterialTheme.typography.bodySmall)
             OutlinedButton(onClick={action {
                 val pending=sync.authorize(selectAccount=true)
-                if(pending!=null)resolution.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+                if (pending != null) {
+                    try { resolution.launch(IntentSenderRequest.Builder(pending.intentSender).build()) }
+                    catch (e: Exception) { sync.authorizationLaunchFailed() }
+                }
             }},enabled=available,modifier=Modifier.testTag("video_google_connect")){Text("Chọn / đổi tài khoản Google")}
             Row {
                 Checkbox(state.enabled,onCheckedChange={sync.setEnabled(it)},enabled=available && state.accountEmail.isNotBlank())

@@ -104,6 +104,7 @@ class VideoStore(context: Context) {
         return save(VideoProject(id,title.take(200),usable.toString(),metadata.durationMs,metadata.width,metadata.height,originalSourceUri=uri.toString()))
     }
     fun retainSubtitle(id:String,uri:Uri)=retain(uri,folder(id),"subtitle")
+    internal fun retainVideoSource(id: String, uri: Uri) = retain(uri, folder(id), "source")
     private fun retain(uri:Uri,folder:File,name:String,forceCopy:Boolean=false):Uri {
         if(uri.scheme=="file")return uri // only internal verification fixtures use file URIs
         require(uri.scheme=="content"){"Chọn video bằng trình chọn tệp của Android."}

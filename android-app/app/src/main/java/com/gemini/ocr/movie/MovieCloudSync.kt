@@ -20,6 +20,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.gemini.ocr.SessionState
 import com.gemini.ocr.video.VideoJobs
+import com.gemini.ocr.video.sync.DriveAccountChanged
 import com.gemini.ocr.video.sync.DriveAuthorizationRequired
 import com.gemini.ocr.video.sync.DrivePlaybackException
 import com.gemini.ocr.video.sync.DrivePlaybackFailure
@@ -110,14 +111,14 @@ class MovieCloudSync internal constructor(private val context:Context) {
         operation.withLock {
             val email=identity.state.value.accountEmail
             require(email.isNotBlank()){"Kết nối tài khoản Google trước khi tải Kho phim."}
-            identity.status("Đang tải Kho phim trên Google Drive…",true)
+            identity.statusForAccount(email, "Đang tải Kho phim trên Google Drive…", true)
             try {
                 val records=identity.repositoryForMovies(email).listMovies()
-                require(identity.state.value.accountEmail==email){"Tài khoản Google đã thay đổi."}
+                if (identity.state.value.accountEmail != email) throw DriveAccountChanged()
                 library.mergeCloud(email,records)
-                identity.status("Đã tải danh mục ${records.size} phim. Chọn Xem ngay hoặc Tải ngoại tuyến.")
-            } catch(e:CancellationException){identity.status("Đã dừng tải Kho phim.");throw e}
-            catch(e:Exception){identity.status(safeMessage(e),needsAuth=e is DriveAuthorizationRequired);throw e}
+                identity.statusForAccount(email, "Đã tải danh mục ${records.size} phim. Chọn Xem ngay hoặc Tải ngoại tuyến.")
+            } catch(e:CancellationException){identity.statusForAccount(email, "Đã dừng tải Kho phim.");throw e}
+            catch(e:Exception){identity.reportDriveFailure(email, e, safeMessage(e));throw e}
         }
     }
 
@@ -149,9 +150,14 @@ class MovieCloudSync internal constructor(private val context:Context) {
             if(original.episodes.all{library.isAvailable(it)})return@withLock original
             library.update(id){it.copy(message="Đang tải bản ngoại tuyến…")}
             val downloaded=try {
-                identity.repositoryForMovies(email).downloadMovie(original,library.folder(id)){message->identity.status(message,true)}
+                identity.repositoryForMovies(email).downloadMovie(original,library.folder(id)) { message -> identity.statusForAccount(email, message, true) }
             } catch(e:CancellationException){throw e}
-            catch(e:Exception){library.update(id){it.copy(message=safeMessage(e))};identity.status(safeMessage(e),needsAuth=e is DriveAuthorizationRequired);throw e}
+            catch(e:DriveAccountChanged){throw e}
+            catch(e:Exception){
+                if (identity.state.value.accountEmail == email) library.update(id) { it.copy(message = safeMessage(e)) }
+                identity.reportDriveFailure(email, e, safeMessage(e))
+                throw e
+            }
             var published=false
             try {
                 require(identity.state.value.accountEmail==email && library.find(id)!=null){"Tài khoản hoặc Kho phim đã thay đổi."}
@@ -168,7 +174,7 @@ class MovieCloudSync internal constructor(private val context:Context) {
                 // After atomic publication these files belong to the saved record, even if an
                 // account switch immediately hides it from the visible catalog.
                 published=true
-                identity.status("Đã tải và xác minh phim; có thể xem ngoại tuyến.")
+                identity.statusForAccount(email, "Đã tải và xác minh phim; có thể xem ngoại tuyến.")
                 saved
             } catch(e:Throwable) {
                 // Only files from this new completed download, never pre-existing media.
@@ -182,22 +188,22 @@ class MovieCloudSync internal constructor(private val context:Context) {
     }
 
     internal suspend fun runQueued(id:String,email:String):Boolean=operation.withLock {
-        if(identity.state.value.accountEmail!=email)return@withLock true
+        if(identity.state.value.accountEmail!=email || identity.state.value.authorizationRequired)return@withLock true
         val movie=library.find(id)?:return@withLock true
         if(movie.accountEmail!=email || library.isHidden(email,id))return@withLock true
         if(movie.syncState=="SYNCED" && movie.cloudId.isNotBlank())return@withLock true
         try {
             while(SessionState.running.value || VideoJobs.get(context).busy.value!=null || VideoJobs.get(context).batchBusy.value!=null) {
-                if(identity.state.value.accountEmail!=email)return@withLock true
+                if(identity.state.value.accountEmail!=email || identity.state.value.authorizationRequired)return@withLock true
                 delay(500)
             }
-            if(identity.state.value.accountEmail!=email)return@withLock true
+            if(identity.state.value.accountEmail!=email || identity.state.value.authorizationRequired)return@withLock true
             library.update(id){it.copy(syncState="UPLOADING",message="Đang tải phim lên Google Drive…")}
             val uploading=library.find(id)?:return@withLock true
             val cloudId=identity.repositoryForMovies(email).publishMovie(uploading){message->
                 if(identity.state.value.accountEmail==email)library.update(id){it.copy(message=message)}
             }
-            if(identity.state.value.accountEmail!=email)return@withLock true
+            if(identity.state.value.accountEmail!=email || identity.state.value.authorizationRequired)return@withLock true
             val saved=library.update(id){current->
                 if(current.titleUpdatedAt!=uploading.titleUpdatedAt ||
                     current.episodes.map{it.id to it.source?.revision}!=uploading.episodes.map{it.id to it.source?.revision}) {
@@ -212,26 +218,35 @@ class MovieCloudSync internal constructor(private val context:Context) {
             }
             true
         } catch(e:CancellationException) {
-            library.update(id){it.copy(syncState="QUEUED",message="Đồng bộ đã tạm dừng; bản trong máy được giữ.")};throw e
-        } catch(e:Exception) {
-            library.update(id){it.copy(syncState="FAILED",message=safeMessage(e))}
-            identity.status(safeMessage(e),needsAuth=e is DriveAuthorizationRequired)
-            false
+            if (identity.state.value.accountEmail == email)
+                library.update(id){it.copy(syncState="QUEUED",message="Đồng bộ đã tạm dừng; bản trong máy được giữ.")}
+            throw e
+        } catch(e:DriveAccountChanged){true}
+        catch(e:Exception) {
+            val message = safeMessage(e)
+            if (identity.state.value.accountEmail == email) library.update(id) { it.copy(syncState = "FAILED", message = message) }
+            identity.reportDriveFailure(email, e, message)
+            e is DriveAuthorizationRequired
         }
     }
     internal suspend fun runProgress(id:String,email:String):Boolean=operation.withLock {
-        if(identity.state.value.accountEmail!=email)return@withLock true
+        if(identity.state.value.accountEmail!=email || identity.state.value.authorizationRequired)return@withLock true
         val movie=library.find(id)?:return@withLock true
         if(movie.accountEmail!=email || movie.cloudId.isBlank() || library.isHidden(email,id))return@withLock true
         try {
             identity.repositoryForMovies(email).publishMovieProgress(movie)
             true
         } catch(e:CancellationException){throw e}
-        catch(_:Exception){false}
+        catch(e:DriveAccountChanged){true}
+        catch(e:Exception){
+            identity.reportDriveFailure(email, e, safeMessage(e))
+            e is DriveAuthorizationRequired
+        }
     }
     private fun safeMessage(error:Exception)=when(error) {
         is DriveAuthorizationRequired->"Cần kết nối lại Google; bản phim trong máy được giữ."
-        else->"Đồng bộ chưa hoàn tất (${error.javaClass.simpleName}); bản trong máy được giữ và sẽ thử lại."
+        is DriveAccountChanged -> error.message.orEmpty()
+        else->"Đồng bộ chưa hoàn tất (${error.javaClass.simpleName}); có thể thử lại, bản trong máy được giữ."
     }
     companion object {
         internal const val TAG="movie-cloud-sync"
@@ -249,10 +264,12 @@ class MovieCloudWorker(context:Context,parameters:WorkerParameters):CoroutineWor
             setForeground(getForegroundInfo())
             val sync=MovieCloudSync.get(applicationContext)
             val success=if(inputData.getBoolean("progressOnly",false))sync.runProgress(id,email) else sync.runQueued(id,email)
-            if(success)Result.success() else Result.retry()
+            if(success)Result.success() else failedAttempt()
         } catch(e:CancellationException){throw e}
-        catch(e:Exception){Result.retry()}
+        catch(e:Exception){failedAttempt()}
     }
+    private fun failedAttempt(): Result = if (runAttemptCount + 1 < VideoCloudSync.MAX_WORK_ATTEMPTS)
+        Result.retry() else Result.failure()
     override suspend fun getForegroundInfo():ForegroundInfo {
         val manager=applicationContext.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(MovieCloudSync.TAG,"Đồng bộ Kho phim",NotificationManager.IMPORTANCE_LOW))
