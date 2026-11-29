@@ -39,6 +39,7 @@ import com.gemini.ocr.SessionState
 import com.gemini.ocr.movie.MovieLibrary
 import com.gemini.ocr.movie.MoviePlaybackActivity
 import com.gemini.ocr.video.VideoActivity
+import com.gemini.ocr.video.BatchPipelineStage
 import com.gemini.ocr.video.VideoJobs
 import com.gemini.ocr.video.VideoPolishPolicy
 import com.gemini.ocr.video.VideoSourceMode
@@ -996,18 +997,31 @@ private fun BatchVideoCard(item: BatchItem, index: Int, total: Int, project: Vid
                 BatchThumbnail(project?.uri.orEmpty(), item.durationMs)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("${index + 1}. ${item.name}", style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text("${BatchWorkflowUi.duration(item.durationMs)} · ${batchStateLabel(item.state)}", style = MaterialTheme.typography.bodySmall,
-                        color = if (item.state == "FAILED") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                    val state = BatchWorkflowUi.episodeState(item, project)
+                    Text("${BatchWorkflowUi.duration(item.durationMs)} · ${batchStateLabel(state)}", style = MaterialTheme.typography.bodySmall,
+                        color = if (state == "FAILED") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                     if (project != null && !showOrdering) {
-                        val stageLabel = if (item.state == "EXPORTING") "Xuất MP4"
-                            else if (project.stage == com.gemini.ocr.video.VideoStage.EXTRACTING && project.message.contains("nhận diện giọng nói", true)) "Đang nhận diện giọng nói"
-                            else BatchWorkflowUi.stageLabel(item.stage)
-                        val stagePercent = if (item.state == "EXPORTING") project.progress.coerceIn(0, 100)
-                            else VideoStageProgress.percent(project, item.stage)
-                        Text("$stageLabel · ${project.cues.size} câu · $stagePercent%", style = MaterialTheme.typography.bodySmall)
-                        if (project.cues.isNotEmpty()) {
-                            Text("Đã dịch hợp lệ: ${VideoStageProgress.translatedCueCount(project)}/${project.cues.size} câu",
+                        val progress = BatchWorkflowUi.episodeProgress(project)
+                        if (progress.ocrPercent == null || state == "EXPORTING" ||
+                            (!progress.ocrStagePending && item.stage != BatchPipelineStage.EXTRACT)) {
+                            val stageLabel = if (state == "EXPORTING") "Xuất MP4"
+                                else if (project.stage == com.gemini.ocr.video.VideoStage.EXTRACTING && project.message.contains("nhận diện giọng nói", true)) "Đang nhận diện giọng nói"
+                                else BatchWorkflowUi.stageLabel(item.stage)
+                            val stagePercent = if (state == "EXPORTING") project.progress.coerceIn(0, 100)
+                                else VideoStageProgress.percent(project, item.stage)
+                            Text("$stageLabel · ${project.cues.size} câu · $stagePercent%", style = MaterialTheme.typography.bodySmall)
+                        }
+                        progress.ocrPercent?.let { percent ->
+                            Text("Quét OCR: $percent%", style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.testTag("batch_ocr_scan_progress"))
+                        }
+                        if (progress.savedCues > 0 || progress.ocrPercent != null) {
+                            Text("Đã dịch hợp lệ: ${progress.translatedCues}/${progress.savedCues} câu",
                                 style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("batch_valid_translation_count"))
+                        }
+                        if (progress.ocrPercent != null) {
+                            Text("Đang chờ dịch: ${progress.pendingCues} câu", style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.testTag("batch_pending_translation_count"))
                         }
                         Text("Nguồn: ${videoResolvedSourceLabel(project)}", style = MaterialTheme.typography.bodySmall)
                     }

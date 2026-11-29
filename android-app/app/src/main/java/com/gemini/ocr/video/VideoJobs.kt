@@ -18,6 +18,8 @@ import java.io.File
 import com.gemini.ocr.video.sync.VideoCloudSync
 import com.gemini.ocr.batch.BatchRecovery
 import com.gemini.ocr.batch.BatchReviewedMemory
+import com.gemini.ocr.batch.BatchOfflineTextAdmission
+import com.gemini.ocr.batch.BatchPlaybackPriority
 import com.gemini.ocr.asr.ChineseAsrModels
 import com.gemini.ocr.asr.ChineseAsrSession
 import kotlin.coroutines.CoroutineContext
@@ -317,6 +319,7 @@ class VideoJobs internal constructor(
             var normalizedCheckpointCues: List<VideoCue>? = null
             var textCheckpoint: VideoStageProgress.TextCheckpoint? = null
             var lastMemorySampleAt = -2_000L
+            var needsFirstOfflineTiming = p.translationMode == VideoTranslationMode.OFFLINE && p.cues.none { it.translation.isNotBlank() }
             fun unstagedTranslationPercent(cues: List<VideoCue>, hybrid: Boolean): Int =
                 if (pipelineStage == null) cues.count { VideoTranslationPlan.isComplete(it, hybrid) } * 100 / cues.size
                 else p.progress
@@ -335,7 +338,8 @@ class VideoJobs internal constructor(
                 // Dispatch and wait checkpoints may only change metadata. Their cue snapshot
                 // already has raw source and draft fields from the last completed write.
                 var captured=if (next.cues === normalizedCheckpointCues) next else when(pipelineStage){
-                    BatchPipelineStage.EXTRACT -> next.copy(cues=next.cues.map{if(it.rawZh.isBlank())it.copy(rawZh=it.source)else it})
+                    BatchPipelineStage.EXTRACT -> if (next.cues.none { it.rawZh.isBlank() }) next else
+                        next.copy(cues = next.cues.map { if (it.rawZh.isBlank()) it.copy(rawZh = it.source) else it })
                     BatchPipelineStage.TRANSLATE -> next.copy(cues=next.cues.map{cue->if(!cue.protectedText && cue.translation.isNotBlank() && cue.draftVi.isBlank())cue.copy(draftVi=cue.translation)else cue})
                     else -> next
                 }
@@ -382,6 +386,14 @@ class VideoJobs internal constructor(
                 }
                 currentCoroutineContext().ensureActive()
             }
+            fun recordFirstOfflineTranslation() {
+                if (!needsFirstOfflineTiming) return
+                needsFirstOfflineTiming = false
+                runCatching {
+                    smartMetrics.set("first_valid_translation_elapsed_ms", p.elapsedMs + (SystemClock.elapsedRealtime() - lastTick).coerceAtLeast(0))
+                    smartMetrics.flush()
+                }
+            }
             suspend fun retryCheckpoint(attempt:Int,at:Long,code:String){
                 runCatching {
                     VideoApiRecovery.currentCapacity()?.let { smartMetrics.capacity(it.limit, it.ceiling) }
@@ -420,7 +432,12 @@ class VideoJobs internal constructor(
                     if(pipelineStage==BatchPipelineStage.CLEAN){
                         gate()
                         val asrAvailable = p.speech.optBoolean("complete") || ChineseAsrModels(context).status().ready
-                        val cleaned=VideoTimeline.validate(VideoStagedPipeline.clean(p.cues,asrAvailable),p.durationMs)
+                        val rows = VideoStagedPipeline.clean(p.cues, asrAvailable)
+                        val adjusted = overrideCleanTimelineForTest?.let { adjust ->
+                            check(com.gemini.ocr.BuildConfig.DEBUG)
+                            adjust(rows)
+                        } ?: rows
+                        val cleaned = VideoTimeline.validate(VideoOfflineOcrDrafts.reconcile(p.cues, adjusted), p.durationMs)
                         store.writeSubtitle(id, "source.zh.srt", VideoStagedPipeline.sourceSrt(cleaned, durationMs = p.durationMs))
                         persist(p.copy(cues=cleaned,stage=VideoStage.REVIEW,progress=100,
                             pipeline=p.pipeline.record(pipelineStage,"COMPLETE",cleaned.size.toLong()).copy(asrStatus=if(p.speech.optBoolean("complete"))"COMPLETE" else if(asrAvailable)"AVAILABLE" else "UNAVAILABLE",
@@ -583,40 +600,90 @@ class VideoJobs internal constructor(
                     if(intended==VideoStage.EXTRACTING){
                         if(hybrid)persist(VideoHybridWorkflow.prepareLocalExtraction(p))
                         gate();persist(p.copy(stage=intended,message="Đang lấy phụ đề nguồn…"))
-                        suspend fun readOcr(forceLocal:Boolean=false): List<VideoCue> {
-                                val visual=!forceLocal && pipelineStage==null && p.translationMode==VideoTranslationMode.GEMINI
-                                val duplicate = if (pipelineStage == BatchPipelineStage.EXTRACT)
-                                    VideoBatchOcrReuse.prepare(context, p, ::gate) else null
-                                duplicate?.cues?.let { rows ->
-                                    p = p.copy(ocrMetrics = org.json.JSONObject().put("exact_source_reuses", 1))
-                                    return rows
+                        suspend fun readOcr(forceLocal: Boolean = false): List<VideoCue> = coroutineScope {
+                            val visual = !forceLocal && pipelineStage == null && p.translationMode == VideoTranslationMode.GEMINI
+                            val duplicate = if (pipelineStage == BatchPipelineStage.EXTRACT)
+                                VideoBatchOcrReuse.prepare(context, p, ::gate) else null
+                            duplicate?.cues?.let { rows ->
+                                p = p.copy(ocrMetrics = org.json.JSONObject().put("exact_source_reuses", 1))
+                                return@coroutineScope rows
+                            }
+                            val admission = currentCoroutineContext()[BatchOfflineTextAdmission]
+                            val overlap = if (admission != null && pipelineStage == BatchPipelineStage.EXTRACT &&
+                                p.translationMode == VideoTranslationMode.OFFLINE) VideoOfflineOcrDrafts(admission, p.glossary) else null
+                            val timelineLock = Mutex()
+                            var sourceEnded = false
+                            val translator = overlap?.let { drafts -> launch {
+                                drafts.translate(next = {
+                                    timelineLock.withLock {
+                                        if (sourceEnded || p.scanMs >= p.durationMs) emptyList() else VideoOfflineOcrDrafts.pending(p)
+                                    }
+                                }, save = { results ->
+                                    timelineLock.withLock {
+                                        val updated = VideoOfflineOcrDrafts.accept(p.cues, results)
+                                        if (updated != p.cues) {
+                                            persist(p.copy(cues = updated, model = VideoOfflineTranslator.MODEL))
+                                            recordFirstOfflineTranslation()
+                                        }
+                                    }
+                                })
+                            } }
+                            // A resumed project already has committed cues before the next decoder checkpoint.
+                            overlap?.checkpointSaved()
+
+                            suspend fun scanGate() {
+                                currentCoroutineContext().ensureActive()
+                                if (overlap == null) gate()
+                                else if (SessionState.running.value || BatchPlaybackPriority.current.restricted()) {
+                                    timelineLock.withLock { gate() }
                                 }
-                                var decoderReopened = false
-                                val checkpoint:suspend(Long,List<VideoCue>,org.json.JSONObject)->Unit={ms,rows,carry->persist(p.copy(scanMs=ms,cues=rows,carry=carry,
-                                    ocrMetrics=carry.optJSONObject("metrics")?:p.ocrMetrics,progress=(ms*100/p.durationMs).toInt(),
-                                    message="${if(visual)"Gemini đang đọc ảnh vùng chữ" else "Đang OCR offline vùng chữ"}: ${ms/1000}/${p.durationMs/1000} giây"))}
-                                val rows = if(visual)VideoVisualDecoder.scan(context,p,::gate,{gate();persist(p.copy(cloudCalls=p.cloudCalls+1))},checkpoint)
-                                else if(forceLocal || pipelineStage==BatchPipelineStage.EXTRACT || hybrid)VideoDecodeRecovery.run(onRetry={attempt,error->
+                            }
+                            var decoderReopened = false
+                            val checkpoint: suspend (Long, List<VideoCue>, org.json.JSONObject) -> Unit = { ms, scanned, carry ->
+                                timelineLock.withLock {
+                                    val rows = if (overlap == null) scanned else VideoOfflineOcrDrafts.retain(p.cues, scanned)
+                                    val action = if (visual) "Gemini đang đọc ảnh vùng chữ" else "Đang OCR offline vùng chữ"
+                                    persist(p.copy(scanMs = ms, cues = rows, carry = carry,
+                                        ocrMetrics = carry.optJSONObject("metrics") ?: p.ocrMetrics, progress = (ms * 100 / p.durationMs).toInt(),
+                                        message = "$action: ${ms / 1000}/${p.durationMs / 1000} giây"))
+                                    if (ms < p.durationMs) overlap?.checkpointSaved()
+                                }
+                            }
+                            val rows = if (visual) VideoVisualDecoder.scan(context, p, ::gate,
+                                { gate(); persist(p.copy(cloudCalls = p.cloudCalls + 1)) }, checkpoint)
+                            else if (forceLocal || pipelineStage == BatchPipelineStage.EXTRACT || hybrid) {
+                                VideoDecodeRecovery.run(onRetry = { attempt, error ->
                                     decoderReopened = true
-                                    gate()
-                                    val stage=BatchPipelineStage.EXTRACT;val old=p.pipeline.task(stage)
-                                    persist(p.copy(pipeline=if(pipelineStage==stage)p.pipeline.copy(stages=p.pipeline.stages+(stage to old.copy(
-                                        status="RETRY_WAIT",errorCode=error.code,nextRetryAt=0)))else p.pipeline,
-                                        message="Bộ đọc video tạm ngừng. Đang mở lại ($attempt/${VideoDecodeRecovery.MAX_REOPENS}); các câu đã nhận được giữ."))
-                                }){
-                                    gate()
-                                    val stage=BatchPipelineStage.EXTRACT;val old=p.pipeline.task(stage)
-                                    if(pipelineStage==stage && old.status=="RETRY_WAIT")persist(p.copy(stage=intended,
-                                        pipeline=p.pipeline.copy(stages=p.pipeline.stages+(stage to old.copy(
-                                            status="RUNNING",attempts=old.attempts+1,errorCode="",nextRetryAt=0))),
-                                        message="Đang tiếp tục đọc video từ mốc đã lưu ${p.scanMs/1000} giây…"))
-                                    // p is refreshed by every checkpoint, including the one forced on
-                                    // a native failure. Never reopen from the original project snapshot.
-                                    VideoDecoder.scanDrafts(context,p,::gate,checkpoint)
+                                    scanGate()
+                                    timelineLock.withLock {
+                                        val stage = BatchPipelineStage.EXTRACT
+                                        val old = p.pipeline.task(stage)
+                                        val waiting = old.copy(status = "RETRY_WAIT", errorCode = error.code, nextRetryAt = 0)
+                                        val pipeline = if (pipelineStage == stage) p.pipeline.copy(stages = p.pipeline.stages + (stage to waiting)) else p.pipeline
+                                        persist(p.copy(pipeline = pipeline,
+                                            message = "Bộ đọc video tạm ngừng. Đang mở lại ($attempt/${VideoDecodeRecovery.MAX_REOPENS}); các câu đã nhận được giữ."))
+                                    }
+                                }) {
+                                    scanGate()
+                                    val source = timelineLock.withLock {
+                                        val stage = BatchPipelineStage.EXTRACT
+                                        val old = p.pipeline.task(stage)
+                                        if (pipelineStage == stage && old.status == "RETRY_WAIT") {
+                                            val resumed = old.copy(status = "RUNNING", attempts = old.attempts + 1, errorCode = "", nextRetryAt = 0)
+                                            persist(p.copy(stage = intended,
+                                                pipeline = p.pipeline.copy(stages = p.pipeline.stages + (stage to resumed)),
+                                                message = "Đang tiếp tục đọc video từ mốc đã lưu ${p.scanMs / 1000} giây…"))
+                                        }
+                                        p
+                                    }
+                                    // A decoder reopen uses the latest durable timeline and carry.
+                                    VideoDecoder.scanDrafts(context, source, ::scanGate, checkpoint)
                                 }
-                                else VideoDecoder.scan(context,p,::gate,checkpoint)
-                                if (!decoderReopened) duplicate?.record(rows, ::gate)
-                                return rows
+                            } else VideoDecoder.scan(context, p, ::gate, checkpoint)
+                            timelineLock.withLock { sourceEnded = true; overlap?.close() }
+                            translator?.join()
+                            if (!decoderReopened) duplicate?.record(rows, ::gate)
+                            if (overlap == null) rows else VideoOfflineOcrDrafts.retain(p.cues, rows)
                         }
                         suspend fun readSpeech(): List<VideoCue> {
                             gate()
@@ -625,7 +692,7 @@ class VideoJobs internal constructor(
                                 message=if(p.cues.isEmpty())"Đang chuẩn bị nhận diện giọng nói offline…" else "OCR thưa; có thể do nội dung hoặc vùng chữ. Đang kiểm tra lời nói để bổ sung khoảng trống; chữ OCR được giữ."))
                             val recognizer=speechRecognizer()
                             return VideoSpeechExtractor.scan(context,p,recognizer,::gate) { ms,rows,state ->
-                                persist(p.copy(scanMs=ms,cues=rows,speech=state,progress=(ms*100/p.durationMs).toInt(),
+                                persist(p.copy(scanMs=ms,cues=VideoOfflineOcrDrafts.retain(p.cues, rows),speech=state,progress=(ms*100/p.durationMs).toInt(),
                                     message="Đang nhận diện giọng nói: ${ms/1000}/${p.durationMs/1000} giây · Đã tạo ${rows.count{it.origin=="ASR"}} câu. ${if(state.optBoolean("needsReview"))"Có đoạn giao với OCR cần kiểm tra." else ""}"))
                             }
                         }
@@ -665,7 +732,8 @@ class VideoJobs internal constructor(
                             else "Không tìm thấy chữ Trung trong vùng đã chọn. Kiểm tra vùng OCR, chọn phụ đề đi kèm hoặc Nhận diện giọng nói."
                         }
                         intended=VideoStage.TRANSLATING
-                        val fresh=if(pipelineStage!=null)cues.map{it.copy(rawZh=it.rawZh.ifBlank{it.source})} else cues
+                        val finalRows = VideoOfflineOcrDrafts.retain(p.cues, cues)
+                        val fresh=if(pipelineStage!=null)finalRows.map{it.copy(rawZh=it.rawZh.ifBlank{it.source})} else finalRows
                         // Sidecar/embedded imports are atomic. If an older checkpoint marked
                         // them partial, retain every saved row while adding the missing IDs.
                         val extracted=if(hybrid && p.sourceMode in setOf(VideoSourceMode.EMBEDDED,VideoSourceMode.SIDECAR) && p.cues.isNotEmpty()){
@@ -696,7 +764,7 @@ class VideoJobs internal constructor(
                         store.writeSubtitle(id, "source.zh.srt", VideoStagedPipeline.sourceSrt(p.cues, true, p.durationMs))
                         persist(p.copy(stage=VideoStage.REVIEW,progress=100,pipeline=if(pipelineStage==null)p.pipeline else p.pipeline.record(pipelineStage,"COMPLETE",p.scanMs),
                             message=if(p.speech.optBoolean("noSpeech"))"Không phát hiện lời nói hoặc phụ đề hợp lệ; không tạo câu giả. Kiểm tra âm thanh/vùng chữ nếu bạn vẫn nghe thấy thoại."
-                                else "Đã lưu ${p.cues.size} câu nguồn và mốc thời gian. ${if(waitForTranslationTools)"Chuẩn bị công cụ dịch rồi bấm Tiếp tục; không phải nhận diện lại." else "Chưa gửi câu nào để dịch."}"))
+                                else "Đã lưu ${p.cues.size} câu nguồn và mốc thời gian. ${if(waitForTranslationTools)"Chuẩn bị công cụ dịch rồi bấm Tiếp tục; không phải nhận diện lại." else "Đang đối chiếu các câu đã lưu để tiếp tục dịch."}"))
                         return@launch
                     }
                     if(hybrid && p.cues.any{!VideoTranslationPlan.isComplete(it,true)})check(AppSettings(context).hasGeminiVideoKey()){
@@ -719,19 +787,17 @@ class VideoJobs internal constructor(
                             // An exact duplicate can reuse this project's local result; no contextual cloud reuse.
                             val translated = if (contextualDrafts != null) {
                                 contextualDrafts.lookup(p.cues, index) ?: run {
-                                    val raw = local.translate(row.source.replace(Regex("\\s*\\n\\s*"), " "))
-                                    StandaloneTranslator.applyGlossaryPostProcess(listOf(row.source), listOf(raw), p.glossary,
-                                        enrichWithBank = false).single().also { contextualDrafts.remember(p.cues, index, it) }
+                                    local.translateSubtitle(row.source, p.glossary).also { contextualDrafts.remember(p.cues, index, it) }
                                 }
                             } else {
                                 val reused=p.cues.firstOrNull{it.id!=row.id && !it.protectedText && it.source==row.source && it.localDraft.isNotBlank()}?.localDraft
-                                val raw=reused?:local.translate(row.source.replace(Regex("\\s*\\n\\s*")," "))
-                                StandaloneTranslator.applyGlossaryPostProcess(listOf(row.source),listOf(raw),p.glossary,enrichWithBank=false).single()
+                                local.translateSubtitle(row.source, p.glossary, reusableDraft = reused)
                             }
                             val updated=p.cues.toMutableList();updated[index]=row.copy(translation=translated,localDraft=translated,
                                 refinementState=if(hybrid)"pending" else "",approved=false,model=VideoOfflineTranslator.MODEL,error="")
                             persist(p.copy(cues=updated,model=VideoOfflineTranslator.MODEL,
                                 progress=unstagedTranslationPercent(updated, hybrid)))
+                            recordFirstOfflineTranslation()
                         }
                         var pendingRepair:VideoTranslationPlan.Batch?=null
                         val textClient=VideoTranslationClient(context)
@@ -1045,6 +1111,7 @@ class VideoJobs internal constructor(
         private val INCOMPLETE_RESPONSE_CODES = setOf("TEXT_INCOMPLETE_RESPONSE", "TEXT_TRUNCATED")
         /** Debug-only observation of synthetic worker failures; never logged or persisted. */
         @Volatile internal var workerFailureForTest: ((Throwable) -> Unit)? = null
+        @Volatile internal var overrideCleanTimelineForTest: ((List<VideoCue>) -> List<VideoCue>)? = null
         private val ACTIVE_STAGES=setOf(VideoStage.EXTRACTING,VideoStage.TRANSLATING,VideoStage.EXPORTING,VideoStage.WAITING_LIVE)
         @Volatile private var instance:VideoJobs?=null
         fun get(context:Context):VideoJobs=instance?:synchronized(this){instance?:VideoJobs(context.applicationContext).also{instance=it}}

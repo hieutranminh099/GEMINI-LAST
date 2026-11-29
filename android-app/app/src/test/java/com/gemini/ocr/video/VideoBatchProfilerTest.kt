@@ -31,6 +31,9 @@ class VideoBatchProfilerTest {
             ),
             ocrMetrics = JSONObject().put("decoded_frames", 120).put("ocr_native_calls", 12)
                 .put("recognition_requests", 10).put("exact_pixel_reused_observations", 25)
+                .put("crop_conversions", 120).put("tail_only_crop_conversions", 42)
+                .put("crop_wall_ms", 6).put("tail_only_crop_wall_ms", 2)
+                .put("codec_wall_ms", 15).put("codec_setup_wall_ms", 3)
                 .put("unrecognized_text", "private-fixture-ignored"))
         val file = File(VideoStore(context).folder(id), "smart-batch-metrics.json")
         val telemetry = VideoBatchTelemetry(context, id)
@@ -64,7 +67,9 @@ class VideoBatchProfilerTest {
             "source_cues" to 5L, "translated_cues" to 4L, "completed_cues" to 4L,
             "pending_cues" to 1L, "approved_cues" to 2L, "needs_review_cues" to 2L,
             "decoded_frames" to 120L, "ocr_native_calls" to 12L, "recognition_requests" to 10L,
-            "exact_pixel_reused_observations" to 25L
+            "exact_pixel_reused_observations" to 25L, "crop_conversions" to 120L,
+            "tail_only_crop_conversions" to 42L, "crop_wall_ms" to 6L, "tail_only_crop_wall_ms" to 2L,
+            "codec_wall_ms" to 15L, "codec_setup_wall_ms" to 3L
         )) assertEquals(key, value, first.getLong(key))
 
         val reopened = VideoBatchTelemetry(context, id)
@@ -86,6 +91,8 @@ class VideoBatchProfilerTest {
         assertEquals(1L, second.getLong("needs_review_cues"))
         assertEquals(0L, second.getLong("decoded_frames"))
         assertEquals(0L, second.getLong("exact_pixel_reused_observations"))
+        assertEquals(0L, second.getLong("codec_wall_ms"))
+        assertEquals(0L, second.getLong("tail_only_crop_conversions"))
         assertEquals(9L, second.getLong("checkpoint_writes"))
         assertEquals(1_900_000_000_000L, second.getLong("retry_after_ms"))
         assertTrue(second.keys().asSequence().all { second.get(it) is Number })
