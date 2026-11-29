@@ -29,8 +29,8 @@ android {
         applicationId = "com.gemini.ocr"
         minSdk = 26
         targetSdk = 35
-        versionCode = 43
-        versionName = "1.8.18"
+        versionCode = 44
+        versionName = "1.8.19"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         if (verificationTestAppId != null) testApplicationId = verificationTestAppId
         manifestPlaceholders["appLabel"] = "Gemini OCR"

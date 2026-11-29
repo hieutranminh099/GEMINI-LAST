@@ -13,6 +13,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+/** An extractor can borrow an idle text slot for local translation of its own committed cues. */
+internal class BatchOfflineTextAdmission(val tryRun: suspend (suspend () -> Unit) -> Boolean) :
+    AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<BatchOfflineTextAdmission>
+}
 
 /**
  * Bounded episode orchestration. Only project IDs cross the channel; callbacks own durable
@@ -45,6 +53,16 @@ internal class BatchEpisodePipeline(
         val lock = Mutex()
         var extracting = false
         var translating = 0
+        fun textAllowed(policy: Admission) = !policy.suspended &&
+            translating < policy.textWorkers.coerceIn(1, workers) && (policy.overlapExtraction || !extracting)
+        suspend fun releaseText() = withContext(NonCancellable) { lock.withLock { translating-- } }
+        val offlineText = BatchOfflineTextAdmission { operation ->
+            val granted = lock.withLock {
+                textAllowed(admission()).also { if (it) translating++ }
+            }
+            if (granted) try { operation() } finally { releaseText() }
+            granted
+        }
         suspend fun <T> admitted(media: Boolean, operation: suspend () -> T): T {
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -56,8 +74,7 @@ internal class BatchEpisodePipeline(
                             if (it) extracting = true
                         }
                     } else {
-                        (translating < policy.textWorkers.coerceIn(1, workers) &&
-                            (policy.overlapExtraction || !extracting)).also {
+                        textAllowed(policy).also {
                             if (it) translating++
                         }
                     }
@@ -69,13 +86,12 @@ internal class BatchEpisodePipeline(
                 currentCoroutineContext().ensureActive()
                 return operation()
             } finally {
-                withContext(NonCancellable) {
-                    lock.withLock { if (media) extracting = false else translating-- }
-                }
+                if (media) withContext(NonCancellable) { lock.withLock { extracting = false } }
+                else releaseText()
             }
         }
         suspend fun prepare(id: String): Boolean = try {
-            if (requiresExtraction(id)) admitted(true) { extract(id) } else extract(id)
+            if (requiresExtraction(id)) admitted(true) { withContext(offlineText) { extract(id) } } else extract(id)
         } catch (cancel: CancellationException) {
             // A cancelled child must also stop the producer; otherwise its rendezvous send can hang.
             this@coroutineScope.cancel(cancel)

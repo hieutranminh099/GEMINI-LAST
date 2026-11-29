@@ -28,6 +28,9 @@ object VideoDecoder {
 
     /** Disabled outside debug builds; native verification observes its own public fixture only. */
     internal var draftObserverForTest:((Long,OcrVideoDraft)->Unit)?=null
+    @Volatile internal var overrideDraftScanForTest: (suspend (
+        VideoProject, suspend () -> Unit, suspend (Long, List<VideoCue>, JSONObject) -> Unit
+    ) -> List<VideoCue>)? = null
     fun metadata(context:Context,uri:Uri):VideoMetadata {
         require(uri.scheme in setOf("content","file")) { "Chọn video cục bộ." }
         val r=MediaMetadataRetriever()
@@ -92,7 +95,10 @@ object VideoDecoder {
     suspend fun scan(context:Context,project:VideoProject,gate:suspend()->Unit,
         checkpoint:suspend(Long,List<VideoCue>,JSONObject)->Unit):List<VideoCue> = scanInternal(context,project,gate,checkpoint,false)
     suspend fun scanDrafts(context:Context,project:VideoProject,gate:suspend()->Unit,
-        checkpoint:suspend(Long,List<VideoCue>,JSONObject)->Unit):List<VideoCue> = scanInternal(context,project,gate,checkpoint,true)
+        checkpoint:suspend(Long,List<VideoCue>,JSONObject)->Unit):List<VideoCue> {
+        if (BuildConfig.DEBUG) overrideDraftScanForTest?.let { return it(project, gate, checkpoint) }
+        return scanInternal(context,project,gate,checkpoint,true)
+    }
     private suspend fun scanInternal(context:Context,project:VideoProject,gate:suspend()->Unit,
         checkpoint:suspend(Long,List<VideoCue>,JSONObject)->Unit,videoDrafts:Boolean):List<VideoCue> {
         val roi=project.roi
@@ -123,9 +129,10 @@ object VideoDecoder {
         fun <T> codecStep(operation:String,block:()->T):T=VideoCodecBoundary.call(operation,
             lastEmitted.coerceAtLeast(project.scanMs),decoderName,block)
         val priorMetrics=project.carry.optJSONObject("metrics")?:JSONObject()
-        val startedAt=SystemClock.elapsedRealtime()
+        val startedAt=SystemClock.elapsedRealtimeNanos()
         var decodedFrames=priorMetrics.optLong("decoded_frames")
         var cropConversions=priorMetrics.optLong("crop_conversions")
+        var tailOnlyCropConversions=priorMetrics.optLong("tail_only_crop_conversions")
         var lumaBufferReuses=priorMetrics.optLong("luma_buffer_reuses")
         var recognitionRequests=priorMetrics.optLong("recognition_requests")
         var refinementRequests=priorMetrics.optLong("refinement_requests")
@@ -142,18 +149,24 @@ object VideoDecoder {
         var lastInputMs=priorMetrics.optLong("last_input_ms",-1)
         var maxOutputMs=priorMetrics.optLong("max_output_ms",-1)
         var trackDurationMs=project.durationMs
-        var cropMs=priorMetrics.optLong("crop_wall_ms")
-        var bitmapMs=priorMetrics.optLong("bitmap_wall_ms")
-        var ocrMs=priorMetrics.optLong("ocr_wall_ms")
+        var cropNs=priorMetrics.optLong("crop_wall_ms")*1_000_000
+        var tailOnlyCropNs=priorMetrics.optLong("tail_only_crop_wall_ms")*1_000_000
+        var bitmapNs=priorMetrics.optLong("bitmap_wall_ms")*1_000_000
+        var ocrNs=priorMetrics.optLong("ocr_wall_ms")*1_000_000
         var gateMs=priorMetrics.optLong("gate_wall_ms")
+        var codecSetupNs=priorMetrics.optLong("codec_setup_wall_ms")*1_000_000
         var codecInputNs=priorMetrics.optLong("codec_input_wall_ms")*1_000_000
         var codecOutputDequeueNs=priorMetrics.optLong("codec_output_dequeue_wall_ms")*1_000_000
         var codecFrameNs=priorMetrics.optLong("codec_frame_with_crop_wall_ms")*1_000_000
         var scanCheckpointNs=priorMetrics.optLong("scan_checkpoint_wall_ms")*1_000_000
         fun metrics(sourceMs:Long):JSONObject {
-            val total=priorMetrics.optLong("total_wall_ms")+SystemClock.elapsedRealtime()-startedAt
+            val total=priorMetrics.optLong("total_wall_ms")+(SystemClock.elapsedRealtimeNanos()-startedAt)/1_000_000
+            // Decoder call/wait time excludes luma cropping. It measures the application
+            // boundary, since MediaCodec does not expose time spent inside hardware decode.
+            val codecNs=codecSetupNs+codecInputNs+codecOutputDequeueNs+(codecFrameNs-cropNs).coerceAtLeast(0)
             return JSONObject().put("schema",1).put("source_video_ms",sourceMs)
                 .put("decoded_frames",decodedFrames).put("crop_conversions",cropConversions)
+                .put("tail_only_crop_conversions",tailOnlyCropConversions)
                 .put("luma_buffer_reuses",lumaBufferReuses)
                 .put("input_samples",inputSamples).put("max_input_burst",maxInputBurst)
                 .put("output_buffers",outputBuffers).put("ready_output_buffers",readyOutputBuffers)
@@ -166,22 +179,24 @@ object VideoDecoder {
                 .put("uncertain_observations",uncertainObservations).put("multiline_observations",multilineObservations)
                 .put("exact_pixel_reused_observations",priorMetrics.optLong("exact_pixel_reused_observations")+reusedObservations)
                 .put("consolidated_ocr_variants", draftTimeline?.consolidatedVariants ?: 0)
-                .put("crop_wall_ms",cropMs).put("bitmap_wall_ms",bitmapMs).put("ocr_wall_ms",ocrMs)
+                .put("crop_wall_ms",cropNs/1_000_000).put("tail_only_crop_wall_ms",tailOnlyCropNs/1_000_000)
+                .put("bitmap_wall_ms",bitmapNs/1_000_000).put("ocr_wall_ms",ocrNs/1_000_000)
                 .put("gate_wall_ms",gateMs).put("total_wall_ms",total)
+                .put("codec_wall_ms",codecNs/1_000_000).put("codec_setup_wall_ms",codecSetupNs/1_000_000)
                 .put("codec_input_wall_ms",codecInputNs/1_000_000)
                 .put("codec_output_dequeue_wall_ms",codecOutputDequeueNs/1_000_000)
                 .put("codec_frame_with_crop_wall_ms",codecFrameNs/1_000_000)
                 .put("scan_checkpoint_wall_ms",scanCheckpointNs/1_000_000)
-                .put("decode_and_other_wall_ms",(total-cropMs-bitmapMs-ocrMs-gateMs).coerceAtLeast(0))
+                .put("decode_and_other_wall_ms",(total-(cropNs+bitmapNs+ocrNs)/1_000_000-gateMs).coerceAtLeast(0))
                 .put("retained_samples_max",VideoOcrFrameRing.CAPACITY + if(videoDrafts)1 else 0)
                 .put("retained_format","ROI luma bytes; bitmap only for OCR")
                 .put("stable_sample_interval_ms",200).put("confirmation_sample_interval_ms",65)
         }
         fun carry(sourceMs:Long)=acc.snapshot().also{if(videoDrafts)it.put("draftQuality",quality.snapshot(it.optString("source")))}.put("metrics",metrics(sourceMs))
         suspend fun saveCheckpoint(sourceMs: Long, cues: List<VideoCue>) {
-            val checkpointAt = System.nanoTime()
+            val checkpointAt = SystemClock.elapsedRealtimeNanos()
             checkpoint(sourceMs, cues, carry(sourceMs))
-            scanCheckpointNs += System.nanoTime() - checkpointAt
+            scanCheckpointNs += SystemClock.elapsedRealtimeNanos() - checkpointAt
         }
         suspend fun recognize(frame:VideoOcrFrame,refinement:Boolean=false,forceNative:Boolean=false):VideoOcrReading? {
             currentCoroutineContext().ensureActive()
@@ -192,14 +207,14 @@ object VideoDecoder {
                 uniformRoiSkips++
                 return VideoOcrReading("")
             }
-            val prepareAt=SystemClock.elapsedRealtime()
+            val prepareAt=SystemClock.elapsedRealtimeNanos()
             val bitmap=bitmapBuffer?.bitmap(frame) ?: frame.bitmap()
-            bitmapMs+=SystemClock.elapsedRealtime()-prepareAt
+            bitmapNs+=SystemClock.elapsedRealtimeNanos()-prepareAt
             if(bitmap.width>frame.width || bitmap.height>frame.height)upscaledRequests++
-            val ocrAt=SystemClock.elapsedRealtime()
+            val ocrAt=SystemClock.elapsedRealtimeNanos()
             if(videoDrafts){
                 val draft=try{withContext(NonCancellable){ocr.processVideoDraft(bitmap)}}
-                    finally{ocrMs+=SystemClock.elapsedRealtime()-ocrAt;checkNotNull(bitmapBuffer).release(bitmap)}
+                    finally{ocrNs+=SystemClock.elapsedRealtimeNanos()-ocrAt;checkNotNull(bitmapBuffer).release(bitmap)}
                 currentCoroutineContext().ensureActive()
                 nativeCalls+=draft.nativePasses
                 if(draft.needsReview)uncertainObservations++
@@ -211,7 +226,7 @@ object VideoDecoder {
             }
             val observation=try {withContext(NonCancellable){ocr.processObservation(bitmap,
                 retainSourceFragments=true,fastDownscale=false,ocrPreCorrection=false,enforceSubtitlePolicy=true)}}
-            finally {ocrMs+=SystemClock.elapsedRealtime()-ocrAt;bitmap.recycle()}
+            finally {ocrNs+=SystemClock.elapsedRealtimeNanos()-ocrAt;bitmap.recycle()}
             nativeCalls+=observation.nativePasses
             if(observation.uncertain)uncertainObservations++
             if(observation.blocks.count{OcrRecoveryPolicy.hasHan(it.text)}>1)multilineObservations++
@@ -221,6 +236,7 @@ object VideoDecoder {
                 .filter{OcrRecoveryPolicy.hasHan(it.text)}.joinToString("\n"){it.text})
         }
         try {
+            val setupAt=SystemClock.elapsedRealtimeNanos()
             val uri=Uri.parse(project.uri);val metadata=metadata(context,uri)
             val cropper=VideoLumaCrop.Sampler(roi,metadata.rotation)
             codecStep("open_source"){extractor.setDataSource(context,uri,null)}
@@ -235,16 +251,17 @@ object VideoDecoder {
             codec=decoder;decoderName=runCatching{decoder.name}.getOrDefault("")
             codecStep("configure"){decoder.configure(format,null,null,0)}
             codecStep("start"){decoder.start()};started=true
+            codecSetupNs+=SystemClock.elapsedRealtimeNanos()-setupAt
             val info=MediaCodec.BufferInfo();var inputEnded=false;var outputEnded=false
             var probeReadyOutput = false
             fun dequeueOutput(timeoutUs: Long): Int {
-                val at = System.nanoTime()
+                val at = SystemClock.elapsedRealtimeNanos()
                 val index = codecStep("dequeue_output") { decoder.dequeueOutputBuffer(info, timeoutUs) }
-                codecOutputDequeueNs += System.nanoTime() - at
+                codecOutputDequeueNs += SystemClock.elapsedRealtimeNanos() - at
                 return index
             }
             fun queueAvailableInputs() {
-                val inputAt = System.nanoTime()
+                val inputAt = SystemClock.elapsedRealtimeNanos()
                 var queued = 0
                 while (!inputEnded && queued < INPUT_BURST_LIMIT) {
                     val inputIndex = codecStep("dequeue_input") { decoder.dequeueInputBuffer(0) }
@@ -265,7 +282,7 @@ object VideoDecoder {
                     }
                 }
                 maxInputBurst = maxOf(maxInputBurst, queued)
-                codecInputNs += System.nanoTime() - inputAt
+                codecInputNs += SystemClock.elapsedRealtimeNanos() - inputAt
             }
             var lastSample=project.scanMs-50;var nextOcr=project.scanMs;var lastCheckpoint=project.scanMs
             var lastText = project.carry.optString("source").let { raw ->
@@ -287,7 +304,7 @@ object VideoDecoder {
                 probeReadyOutput = index >= 0
                 var captured:VideoOcrFrame?=null
                 if(index>=0){watchdog.progress();val ms=info.presentationTimeUs/1000
-                    val frameAt = System.nanoTime()
+                    val frameAt = SystemClock.elapsedRealtimeNanos()
                     VideoCodecBoundary.withRelease(read={
                         outputBuffers++;if(info.size==0)zeroSizeOutputs++
                         if(info.size>0)maxOutputMs=maxOf(maxOutputMs,ms)
@@ -296,7 +313,7 @@ object VideoDecoder {
                         if(info.size>0 && ms>=project.scanMs && ms<project.durationMs && (videoDrafts || retain)){
                             val decoded=codecStep("read_frame"){decoder.getOutputImage(index)}
                                 ?:throw VideoDecodeException("FRAME_NULL","read_frame",lastEmitted)
-                            val cropAt=SystemClock.elapsedRealtime()
+                            val cropAt=SystemClock.elapsedRealtimeNanos()
                             val reusableLuma = if (retain) {
                                 ring.evictLumaForNextSample(reuse.referenceFrame, tail?.frame)
                             } else {
@@ -306,8 +323,14 @@ object VideoDecoder {
                                 val crop=decoded.cropRect;val plane=decoded.planes[0]
                                 cropper.sample(ms,plane.buffer,plane.rowStride,plane.pixelStride,
                                     crop.left,crop.top,crop.width(),crop.height(),reusableLuma)
-                            }finally{runCatching{decoded.close()};cropMs+=SystemClock.elapsedRealtime()-cropAt}
+                            }finally{
+                                runCatching{decoded.close()}
+                                val elapsed=SystemClock.elapsedRealtimeNanos()-cropAt
+                                cropNs+=elapsed
+                                if(!retain)tailOnlyCropNs+=elapsed
+                            }
                             cropConversions++
+                            if(!retain)tailOnlyCropConversions++
                             if(frame.luma===reusableLuma)lumaBufferReuses++
                             // One extra owned ROI records the actual final decoded image, even
                             // when it falls between the normal 50ms retained samples.
@@ -316,7 +339,7 @@ object VideoDecoder {
                         }
                         outputEnded=info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM!=0
                     },release={codecStep("release_output"){decoder.releaseOutputBuffer(index,false)}})
-                    codecFrameNs += System.nanoTime() - frameAt
+                    codecFrameNs += SystemClock.elapsedRealtimeNanos() - frameAt
                 } else watchdog.check(lastEmitted.coerceAtLeast(project.scanMs))
                 // The ROI owns its bytes. Never hold a vendor decoder output across native OCR,
                 // a Live gate or an AtomicFile write; these operations may take seconds.

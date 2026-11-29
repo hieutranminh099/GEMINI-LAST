@@ -3,7 +3,9 @@ package com.gemini.ocr.batch
 import com.gemini.ocr.video.BatchPipelineStage
 
 import com.gemini.ocr.video.VideoProject
+import com.gemini.ocr.video.VideoSourceMode
 import com.gemini.ocr.video.VideoStageProgress
+import com.gemini.ocr.video.VideoTranslationMode
 
 /** Presentation only. Moving between steps never starts work or changes saved processing settings. */
 object BatchWorkflowUi {
@@ -20,11 +22,49 @@ object BatchWorkflowUi {
     fun reviewAvailable(batch: BatchProject, projects: List<VideoProject>): Boolean =
         batch.outputs.isNotEmpty() || projects.any { p -> batch.items.any { it.projectId == p.id } && p.cues.isNotEmpty() }
 
+    internal data class EpisodeProgress(val ocrPercent: Int?, val savedCues: Int, val translatedCues: Int,
+                                        val ocrStagePending: Boolean) {
+        val pendingCues get() = savedCues - translatedCues
+    }
+
+    internal fun episodeProgress(project: VideoProject): EpisodeProgress {
+        val offlineOcr = usesOfflineImageOcr(project)
+        return EpisodeProgress(
+            if (offlineOcr) VideoStageProgress.percent(project, BatchPipelineStage.EXTRACT) else null,
+            project.cues.size,
+            VideoStageProgress.translatedCueCount(project),
+            offlineOcr && stagedOcrIsPending(project)
+        )
+    }
+
+    private fun usesOfflineImageOcr(project: VideoProject): Boolean {
+        if (project.translationMode != VideoTranslationMode.OFFLINE) return false
+        if (project.sourceMode == VideoSourceMode.OCR) return true
+        if (project.sourceMode != VideoSourceMode.AUTO || project.speech.optBoolean("asrActive")) return false
+        return when (project.speech.optString("resolvedSource")) {
+            "OCR" -> true
+            "" -> project.cues.any { it.origin.startsWith("OCR") }
+            else -> false
+        }
+    }
+
+    private fun stagedOcrIsPending(project: VideoProject): Boolean = project.pipeline.currentStage == BatchPipelineStage.EXTRACT &&
+        project.pipeline.task(BatchPipelineStage.EXTRACT).status in setOf("RUNNING", "PAUSED", "RETRY_WAIT", "NEEDS_REVIEW")
+
+    private fun awaitingOcrCompletion(project: VideoProject): Boolean = stagedOcrIsPending(project) && usesOfflineImageOcr(project)
+
+    internal fun episodeState(item: BatchItem, project: VideoProject?): String =
+        if (project != null && awaitingOcrCompletion(project)) project.pipeline.task(BatchPipelineStage.EXTRACT).status
+        else item.state
+
     fun progress(batch: BatchProject, projects: List<VideoProject>): Float {
         if (batch.items.isEmpty()) return 0f
         return batch.items.map { item ->
             val video = projects.firstOrNull { it.id == item.projectId }
-            if (item.state == "DONE" && (video == null || VideoStageProgress.completed(video, BatchPipelineStage.FINISH))) 1f
+            if (video != null && awaitingOcrCompletion(video)) {
+                // While cues are accumulating, translation of the saved prefix does not advance a finished stage.
+                VideoStageProgress.percent(video, BatchPipelineStage.EXTRACT).coerceAtMost(99) / 500f
+            } else if (item.state == "DONE" && (video == null || VideoStageProgress.completed(video, BatchPipelineStage.FINISH))) 1f
             else if (video != null && video.pipeline.version > 0) {
                 val completed = BatchPipelineStage.entries.count { VideoStageProgress.completed(video, it) } / 5f
                 val task = video.pipeline.task(video.pipeline.currentStage)
@@ -49,7 +89,7 @@ object BatchWorkflowUi {
 
     fun completionCounts(batch: BatchProject, projects: List<VideoProject>): CompletionCounts {
         val byId = projects.associateBy { it.id }
-        val members = batch.items.mapNotNull { byId[it.projectId] }
+        val members = batch.items.mapNotNull { byId[it.projectId] }.filterNot(::awaitingOcrCompletion)
         return CompletionCounts(
             members.count { VideoStageProgress.completed(it, BatchPipelineStage.EXTRACT) },
             members.count(VideoStageProgress::translationComplete),

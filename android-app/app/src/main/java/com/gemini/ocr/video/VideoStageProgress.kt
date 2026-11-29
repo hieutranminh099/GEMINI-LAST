@@ -9,7 +9,10 @@ object VideoStageProgress {
     fun translationComplete(project: VideoProject): Boolean = VideoStagedPipeline.extracted(project) &&
         if (project.cues.isEmpty()) project.speech.optBoolean("noSpeech") &&
             project.pipeline.task(BatchPipelineStage.TRANSLATE).status == "COMPLETE"
-        else translatedCueCount(project) == project.cues.size
+        else project.cues.all {
+            !VideoOfflineOcrDrafts.needsReconciliation(it) && it.translation.isNotBlank() &&
+                VideoTranslationPlan.isComplete(it, project.translationMode == VideoTranslationMode.HYBRID)
+        }
 
     fun completed(project: VideoProject, stage: BatchPipelineStage): Boolean = when (stage) {
         BatchPipelineStage.EXTRACT -> VideoStagedPipeline.extracted(project)

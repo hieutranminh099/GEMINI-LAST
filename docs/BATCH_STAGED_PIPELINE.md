@@ -18,7 +18,7 @@ Tích hợp trên source **1.8.12 / code 37**, ngày 10/11/2026: `BatchJobs.exec
 
 | Giai đoạn | Đường xử lý và dữ liệu bền vững |
 |---|---|
-| `EXTRACT` | Đọc phụ đề văn bản hoặc `VideoDecoder` OCR cục bộ, độc lập `translationMode` và khóa Gemini. Giữ ID, timestamp, `rawZh`, scan/carry; lưu `source.zh.srt`. |
+| `EXTRACT` | Đọc phụ đề văn bản hoặc `VideoDecoder` OCR cục bộ, độc lập `translationMode` và khóa Gemini. Giữ ID, timestamp, `rawZh`, scan/carry; lưu `source.zh.srt`. Khi batch dịch trên máy, OCR có thể lưu bản dịch của các câu đã chốt trong lúc quét tiếp. |
 | `CLEAN` | Chuẩn hóa khoảng trắng, giữ nhiều dòng, không gộp câu gần giống. Lưu riêng `correctedZh`, cờ bất thường và trạng thái ASR. |
 | `TRANSLATE` | Tái sử dụng exact memory/cache có phạm vi. HYBRID và GEMINI lập nhóm từ ID chưa hoàn tất theo giới hạn số câu và ngân sách token ước tính. Mỗi nhóm giữ ngữ cảnh lân cận. Worker lưu từng kết quả hợp lệ theo ID vào checkpoint trước khi lập nhóm kế tiếp. |
 | `POLISH` | HYBRID dùng bản dịch đã lưu để hoàn thành bước này. GEMINI giữ lượt riêng cho câu được đánh dấu/quá dài. Giữ `draftVi`, ghi `polishedVi`; không đổi ID/timestamp. OFFLINE chỉ đánh dấu cần kiểm tra. |
@@ -33,6 +33,16 @@ Trong **Thiết lập phụ đề → Dịch đồng thời**, giữ các cấu 
 EXTRACT staged dùng `processVideoDraft()` để giữ chữ Han thực tế có độ tin cậy thấp/không biết thành bản nháp cần kiểm tra; không hạ ngưỡng hay thay thân hàm OCR của Live. `VideoDraftTimeline` chỉ gộp các quan sát liền nhau giống hoàn toàn. Quan sát chưa được xác nhận vẫn được lưu với `OCR_UNSTABLE_SINGLE_FRAME`, thay vì bỏ cả đoạn nhiều dòng do từng ký tự OCR dao động. Bằng chứng đơn được giới hạn tới mẫu tiếp theo/200 ms sau lần nhìn thấy cuối, không kéo qua khoảng không biết; khoảng bất định được gắn cờ. `rawZh` giữ xuống dòng từ OCR, confidence là giá trị native thực tế (nullable), không lấy số demo. Luồng video cũ giữ quorum ba. Bộ giải mã sao chép ROI sang bộ đệm luma hữu hạn rồi trả output cho codec trước khi chờ OCR hoặc ghi checkpoint. Kiểm tra đuôi track ngăn đánh dấu trích xuất hoàn tất khi decode kết thúc sớm.
 
 `VideoStageCheckpoint` lưu `status`, `lastCheckpoint`, `attempts`, `errorCode`, `nextRetryAt` và `lastApiFailure` tùy chọn; trạng thái gồm `PENDING`, `RUNNING`, `RETRY_WAIT`, `COMPLETE`, `PAUSED`, `NEEDS_REVIEW`. Mốc trích xuất là `scanMs`; mốc dịch/hiệu đính là số câu đã có kết quả. Timeline và checkpoint nằm trong **cùng một AtomicFile** của dự án, nên không thể đánh dấu hoàn tất trước dữ liệu. Batch giữ `currentStage`, thứ tự tập và trạng thái từng item trong AtomicFile riêng; khi tiếp tục, worker đối chiếu lại dự án con thay vì tin trạng thái batch cũ.
+
+### Dịch trên máy trong lúc OCR
+
+Sau mỗi checkpoint OCR, `VideoOfflineOcrDrafts` chọn tối đa 12 câu đã chốt và đã lưu. Câu còn trong carry, câu có cờ OCR chưa chắc chắn và bản dịch đã duyệt được bỏ qua ở bước này. Một thông báo gộp báo có checkpoint mới. Các câu chờ nằm trong timeline trên đĩa và được lấy lại từ checkpoint mới nhất. Worker dùng một suất dịch còn trống trong bộ điều phối batch, nhường Live và playback, đồng thời chỉ sử dụng model đã tải. Khi thiếu tài nguyên, bước TRANSLATE xử lý phần còn lại sau OCR.
+
+Một writer tuần tự ghi cả snapshot OCR và bản dịch vào checkpoint của dự án. Khi ghi kết quả NMT, writer kiểm tra ID, phiên bản, nguồn và mốc thời gian. Bước CLEAN đối chiếu bản dịch sớm với nguồn và lần xuất hiện trên timeline cuối. Câu bị sửa, tách hoặc gộp sẽ đi qua TRANSLATE nếu kết quả cũ không còn khớp. Các câu đã duyệt tiếp tục được bảo vệ. Màn hình Tiến độ hiển thị riêng phần trăm OCR, số câu đã có bản dịch hợp lệ và số câu đã lưu còn chờ dịch. SRT/ASS và MP4 dùng bước hoàn thiện hiện có.
+
+`VideoOfflineOcrOverlapTest` chạy worker và AtomicFile thật với OCR và NMT giả. Ca đối chiếu dùng cùng fixture ở chế độ tuần tự do tài nguyên bị giới hạn. Log đánh dấu số câu đã ghi trước EOS, số bản dịch giữ được qua phục hồi và số câu bị thay đổi khi CLEAN. Kết quả này kiểm chứng thứ tự xử lý và lưu dữ liệu.
+
+Khi đo trên thiết bị, lưu `codec_wall_ms`, `crop_wall_ms`, `bitmap_wall_ms`, `ocr_wall_ms`, `checkpoint_wall_ms`, `ocr_native_calls` và `peak_pss_kib` từ profiler. `first_valid_translation_elapsed_ms` ghi mốc dịch trên máy đầu tiên sau khi lưu thành công, tính theo thời gian xử lý tích lũy. Đo thêm wall time từ lúc bấm chạy đến lần có bản dịch đầu tiên, lúc OCR xong và lúc hoàn tất toàn bộ. `peak_pss_kib` là đỉnh PSS trong các mẫu đã lấy. So sánh các lượt trên cùng thiết bị, tệp, vùng chữ, chế độ và model đã tải, với dự án thử mới để tránh tái sử dụng timeline đã quét.
 
 Mỗi worker có thể giữ tối đa 4 MiB dữ liệu JSON của các khối câu từ checkpoint trước. Khối giữ nguyên được ghi liền một lần. Trong khối đã sửa, chỉ những câu thay đổi cần mã hóa lại nếu còn bản lưu. Checkpoint có thể bỏ trường chứa đúng giá trị mặc định mà trình đọc schema 1 khôi phục.
 
